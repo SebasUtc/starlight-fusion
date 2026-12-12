@@ -16,4 +16,5 @@ cmake-build-*/
 # Entornos locales
 .vs/
 .vscode/
-.opencode/
+.opencode/ 
+refs/ 

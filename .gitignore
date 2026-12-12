@@ -1,0 +1,19 @@
+# Modelos IA y binarios pesados
+*.gguf
+*.bin
+*.iso
+*.wbfs
+
+# Compilación y cachés
+build/
+out/
+cmake-build-*/
+*.obj
+*.exe
+*.dll
+*.pdb
+
+# Entornos locales
+.vs/
+.vscode/
+.opencode/

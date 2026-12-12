@@ -18,3 +18,5 @@ cmake-build-*/
 .vscode/
 .opencode/ 
 refs/ 
+*.rvz 
+*.pak

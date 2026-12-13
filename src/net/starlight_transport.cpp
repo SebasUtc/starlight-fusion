@@ -106,6 +106,21 @@ void transport_recv(ReceiveCallback callback) {
     }
 }
 
+int transport_send_to(const uint8_t* data, int length, const sockaddr_in& to) {
+    if (!g_init || g_socket == INVALID_SOCKET || !data || length <= 0) return -1;
+
+    int sent = sendto(g_socket,
+                      reinterpret_cast<const char*>(data), length, 0,
+                      reinterpret_cast<sockaddr*>(&to), sizeof(to));
+    if (sent == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err != WSAEWOULDBLOCK) {
+            ::fprintf(stderr, "[Starlight] sendto() error: %d\n", err);
+        }
+    }
+    return sent;
+}
+
 SOCKET transport_get_socket() { return g_socket; }
 const TransportConfig& transport_get_config() { return g_config; }
 

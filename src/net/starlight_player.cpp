@@ -1,4 +1,5 @@
 #include "starlight_player.hpp"
+#include "starlight_transport.hpp"
 #include "starlight_protocol.hpp"
 
 #include <cstdio>
@@ -14,13 +15,6 @@ static InterpolationConfig g_interp_config{};
 static bool g_init = false;
 
 // ── Utilidades ─────────────────────────────────────────────────────
-
-static uint32_t monotonic_ms() {
-    // Contador simple de ticks (en producción usar QueryPerformanceCounter).
-    static uint32_t counter = 0;
-    counter++;
-    return counter;
-}
 
 static float clamp01(float v) {
     return (v < 0.0f) ? 0.0f : (v > 1.0f) ? 1.0f : v;

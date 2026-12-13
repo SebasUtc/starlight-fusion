@@ -17,5 +17,6 @@ void starlight_net_frame();
 
 bool starlight_net_is_ready();
 bool starlight_net_is_host();
+bool starlight_net_is_connected();
 
 } // namespace starlight::net

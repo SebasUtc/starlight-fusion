@@ -10,30 +10,61 @@ namespace starlight::net {
 
 static bool g_ready = false;
 static bool g_host_mode = false;
+static bool g_client_connected = false;
 
 // ── Handlers de paquetes ───────────────────────────────────────────
 
-static void on_join_packet(const uint8_t* data, int /*length*/, const sockaddr_in& /*from*/) {
+static void on_join_packet(const uint8_t* data, int /*length*/, const sockaddr_in& from) {
     const auto* pkt = reinterpret_cast<const PacketJoin*>(data);
     if (g_host_mode) {
-        // Servidor: asignar ID y enviar ACK.
-        PacketJoinAck ack{};
-        ack.type = PacketType::JOIN_ACK;
-        ack.player_count = 1;
-        // Buscar ID libre.
+        // Buscar ID libre (1-3).
+        uint8_t assigned_id = 0;
         for (int i = 1; i < 4; ++i) {
             auto* p = player_get(static_cast<uint8_t>(i));
             if (p && !p->active) {
-                ack.player_id = static_cast<uint8_t>(i);
-                player_update_remote_join(ack.player_id, pkt->name);
+                assigned_id = static_cast<uint8_t>(i);
                 break;
             }
         }
-        // Enviar ACK al remitente.
-        uint8_t buf[sizeof(PacketJoinAck)] = {};
-        protocol_serialize_player_state(nullptr, buf, 0); // placeholder
-        // (Se implementa envío real en la versión completa)
-        (void)buf;
+        if (assigned_id == 0) return; // Sin slots disponibles.
+
+        // Registrar jugador con nombre y guardar dirección del cliente.
+        auto* p = player_get(assigned_id);
+        if (p) {
+            p->id = assigned_id;
+            p->active = true;
+            p->peer = from; // Guardar sockaddr_in del cliente remoto.
+            if (pkt) {
+                ::strncpy(p->name, pkt->name, sizeof(p->name) - 1);
+                p->name[sizeof(p->name) - 1] = '\0';
+            }
+            ::printf("[Starlight] Jugador %s (ID=%u) unido desde %s:%u.\n",
+                     p->name, assigned_id,
+                     inet_ntoa(from.sin_addr), ntohs(from.sin_port));
+        }
+
+        // Enviar PKT_JOIN_ACK al cliente.
+        PacketJoinAck ack{};
+        ack.type     = PacketType::JOIN_ACK;
+        ack.player_id = assigned_id;
+        ack.player_count = static_cast<uint8_t>(player_count_active());
+
+        int sent = transport_send_to(reinterpret_cast<const uint8_t*>(&ack),
+                                     sizeof(ack), from);
+        if (sent > 0) {
+            ::printf("[Starlight] JOIN_ACK enviado a %s (slot %u).\n",
+                     inet_ntoa(from.sin_addr), assigned_id);
+        }
+    }
+}
+
+static void on_join_ack_packet(const uint8_t* data, int /*length*/, const sockaddr_in& /*from*/) {
+    const auto* pkt = reinterpret_cast<const PacketJoinAck*>(data);
+    if (!g_host_mode && pkt) {
+        // Cliente: conexión establecida.
+        g_client_connected = true;
+        ::printf("[Starlight] JOIN_ACK recibido — conectado (slot %u, %u jugadores).\n",
+                 pkt->player_id, pkt->player_count);
     }
 }
 
@@ -53,6 +84,7 @@ static void on_keep_alive(const uint8_t* /*data*/, int /*length*/, const sockadd
 static PacketHandler get_handler(PacketType type) {
     switch (type) {
         case PacketType::JOIN:         return on_join_packet;
+        case PacketType::JOIN_ACK:     return on_join_ack_packet;
         case PacketType::PLAYER_STATE: return on_player_state_packet;
         case PacketType::KEEP_ALIVE:   return on_keep_alive;
         default: return nullptr;
@@ -76,12 +108,11 @@ void starlight_net_frame() {
     // 2. Marcar jugadores inactivos.
     player_mark_inactive();
 
-    // 3. Enviar estado local (20-30 Hz).
+    // 3. Enviar estado local (~25 Hz).
     static uint32_t last_send = 0;
-    static uint32_t tick = 0;
-    uint32_t now = 0;
-    // Usar un contador simple para ~25 Hz (cada 4 frames a 100fps).
-    if (tick++ % 4 == 0) {
+    uint32_t now = monotonic_ms();
+    if (now - last_send >= 40) {
+        last_send = now;
         Vec3f pos, rot;
         player_get_local_pos(pos);
         player_get_local_rot(rot);
@@ -138,5 +169,6 @@ void starlight_net_cleanup() {
 
 bool starlight_net_is_ready() { return g_ready; }
 bool starlight_net_is_host() { return g_host_mode; }
+bool starlight_net_is_connected() { return g_client_connected; }
 
 } // namespace starlight::net

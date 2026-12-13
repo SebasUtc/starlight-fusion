@@ -73,7 +73,7 @@ int transport_send(const uint8_t* data, int length) {
 
     int sent = sendto(g_socket,
                       reinterpret_cast<const char*>(data), length, 0,
-                      reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
+                      reinterpret_cast<const sockaddr*>(&remote), sizeof(remote));
     if (sent == SOCKET_ERROR) {
         int err = WSAGetLastError();
         if (err != WSAEWOULDBLOCK) {
@@ -111,7 +111,7 @@ int transport_send_to(const uint8_t* data, int length, const sockaddr_in& to) {
 
     int sent = sendto(g_socket,
                       reinterpret_cast<const char*>(data), length, 0,
-                      reinterpret_cast<sockaddr*>(&to), sizeof(to));
+                      reinterpret_cast<const sockaddr*>(&to), sizeof(to));
     if (sent == SOCKET_ERROR) {
         int err = WSAGetLastError();
         if (err != WSAEWOULDBLOCK) {

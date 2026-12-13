@@ -10,11 +10,13 @@
 #include <winsock2.h>
 #include <cstdint>
 
+namespace starlight::net {
+
+struct PacketPlayerState;
+
 struct Vec3f {
     float x, y, z;
 };
-
-namespace starlight::net {
 
 struct PlayerData {
     uint8_t    id;

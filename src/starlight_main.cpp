@@ -13,6 +13,13 @@
  *
  * Los jugadores remotos se actualizan escribiendo directamente en
  * MarioActor::mPosition y MarioActor::mRotation.
+ *
+ * ── Enlace sin dependencias externas ──
+ * NebulaModApi* se obtiene dinámicamente por GetModuleHandleA / GetProcAddress
+ * llamando a "nebula_game_mod_api" en nebula.dll.
+ * MarioAccess_getPlayerActor se resuelve igual (fallback nullptr).
+ * LumaMod* se almacena en nebula_mod_init_wrapper y se retorna desde
+ * nebula_mod_get_instance().
  */
 
 #include "net/starlight_net.hpp"
@@ -22,95 +29,147 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <winsock2.h>
 #include <windows.h>
+#include <winsock2.h>
+#include <stdint.h>
+#include "nebula_mod_api.h"
+#include "luma.h"
+#include "luma_player.h"
 
-// ── Headers de Nebula (inyectados por el linker del host) ────────
+// ── Macros de exportación MSVC para DLL ──────────────────────────
 
-struct LumaMod;
-typedef void* LumaActor;
-
-extern "C" {
-
-/* Nebula API — provisto por el host Nebula en tiempo de ejecución */
-extern int32_t nebula_mod_subscribe(int32_t event, void* callback, void* user);
-extern int32_t nebula_mod_event_count();
-extern int32_t nebula_mod_init_wrapper(const LumaMod* mod);
-extern const LumaMod* nebula_mod_get_instance();
-
-/* Luma imports — macro LUMA_SERVICE genera la tabla de servicios */
-#define LUMA_SERVICE(slot, name, major_minor) \
-    { 0, 0, name, major_minor, &slot, 0, 0, 0 }
-
-/* LumaServiceTable — versión base del servicio */
-typedef struct LumaServiceTable {
-    int32_t (*get_version)(void);
-} LumaServiceTable;
-
-/* LumaPlayerInit — definido en luma_player.h como struct con size, input, pad, pos[3], rot[3] */
-typedef struct LumaPlayerInit {
-    uint32_t size;
-    int32_t  input;      /* LumaPlayerInput enum: PAD=0, NONE=1 */
-    uint32_t pad;
-    float    pos[3];
-    float    rot[3];
-} LumaPlayerInit;
-
-/*
- * LumaPlayerService — definición fiel a luma_player.h v1.1.
- *
- * make() crea un jugador extra y devuelve su LumaActor (MarioActor*) en *out.
- * remove() destruye el jugador extra.
- * set_drawn() activa las partes renderizables del jugador.
- */
-typedef struct LumaPlayerService {
-    LumaServiceTable base;
-    int32_t (*make)(const LumaMod* mod, const LumaPlayerInit* init, LumaActor* out);
-    int32_t (*remove)(const LumaMod* mod, LumaActor player);
-    int32_t (*set_drawn)(const LumaMod* mod, LumaActor player, uint32_t parts);
-} LumaPlayerService;
-
-/*
- * Slot del servicio de jugadores.
- * LUMA_SERVICE vincula este símbolo a la tabla de imports de Nebula.
- */
-static LumaPlayerService g_player_service;
-LUMA_SERVICE(g_player_service, "player", "1.1");
-
-/* Bits de renderizado — definido en luma_player.h como (1u << 2) - 1u = 7 */
-#define LUMA_PLAYER_DRAWN_ALL ((1u << 2) - 1u)
+#ifndef LUMA_EXPORT
+#define LUMA_EXPORT __declspec(dllexport)
+#endif
 
 /*
  * MarioActor / LiveActor — definición mínima para inyección de estado.
  *
  * MarioActor hereda de LiveActor. Los campos de posición y rotación
- * están en LiveActor:
- *   Vec3f mPosition;   /* x, y, z — posición 3D */
- *   Vec3f mRotation;   /* pitch, yaw, roll en grados */
+ * están en LiveActor, usando starlight::net::Vec3f definido en
+ * starlight_player.hpp (incluido arriba via starlight_net.hpp).
  */
-struct Vec3f {
-    float x, y, z;
-};
-
 class LiveActor {
 public:
-    Vec3f mPosition;
-    Vec3f mRotation;
+    starlight::net::Vec3f mPosition;
+    starlight::net::Vec3f mRotation;
 };
 
 class MarioActor : public LiveActor {
     /* campos adicionales no usados aquí — no son necesarios para sync de posición/rot */
 };
 
+// ── Nebula API — resolución dinámica (sin .lib externa) ──────────
+
 /*
- * Acceso al jugador local (MarioActor* del jugador 1).
- * Se importa del host Nebula en tiempo de ejecución.
+ * NebulaModApi — tabla de funciones provista por el host Nebula.
+ * Se obtiene dinámicamente en init_nebula_api() vía:
+ *   GetModuleHandleA("nebula") → nebula_game_mod_api() → NebulaModApi*
+ *
+ * La definición completa se obtiene de nebula_mod_api.h incluido arriba.
  */
-extern "C" MarioActor* MarioAccess_getPlayerActor();
 
-} /* extern "C" */
+static const NebulaModApi* g_nebula_api = nullptr;
 
-/* ── Callback NEBULA_MOD_EVENT_FRAME ──────────────────────────── */
+static void init_nebula_api(void) {
+    if (g_nebula_api) return;
+
+    HMODULE hNebula = GetModuleHandleA("nebula");
+    if (!hNebula) return;
+
+    typedef const NebulaModApi* (*ApiFunc)(void);
+    ApiFunc fn = (ApiFunc)GetProcAddress(hNebula, "nebula_game_mod_api");
+    if (fn) {
+        g_nebula_api = fn();
+    }
+}
+
+/*
+ * nebula_mod_subscribe — envuelve NebulaModApi::subscribe.
+ * Devuelve -1 si la API no está disponible (no suscribe).
+ */
+static int32_t nebula_mod_subscribe(int32_t event, void* callback, void* user) {
+    (void)event;
+    (void)callback;
+    (void)user;
+    if (!g_nebula_api || !g_nebula_api->subscribe) return -1;
+    return g_nebula_api->subscribe((NebulaModEvent)event,
+                                   (NebulaModCallback)callback, user);
+}
+
+/*
+ * nebula_mod_get_instance — retorna el LumaMod* pasado a
+ * nebula_mod_init_wrapper.
+ */
+static const LumaMod* g_luma_mod_instance = nullptr;
+
+static const LumaMod* nebula_mod_get_instance(void) {
+    return g_luma_mod_instance;
+}
+
+/*
+ * MarioAccess_getPlayerActor — resuelve el símbolo dinámicamente.
+ * Se busca en la imagen del proceso (Nebula / smg_game).
+ * Devuelve nullptr si no se encuentra (fallback seguro).
+ */
+extern "C" MarioActor* MarioAccess_getPlayerActor(void) {
+    typedef MarioActor* (*GetPlayerActorFn)(void);
+    /* Probar nombres comunes del símbolo en MSVC */
+    static GetPlayerActorFn fn = nullptr;
+    if (!fn) {
+        HMODULE hMod = GetModuleHandleA(nullptr); /* imagen base del proceso */
+        if (hMod) {
+            fn = (GetPlayerActorFn)GetProcAddress(hMod, "?getPlayerActor@MarioAccess@@YAPAVMarioActor@@XZ");
+        }
+        /* Mangling Itanium (clang++ / MinGW — smg_game.dll compilado con clang) */
+        if (!fn) {
+            fn = (GetPlayerActorFn)GetProcAddress(hMod, "_ZN11MarioAccess14getPlayerActorEv");
+        }
+        /* Nombre C sin decorar */
+        if (!fn) {
+            fn = (GetPlayerActorFn)GetProcAddress(hMod, "MarioAccess_getPlayerActor");
+        }
+        /* Si aún no se encontró, probar en nebula.dll */
+        if (!fn) {
+            HMODULE hNebula = GetModuleHandleA("nebula");
+            if (hNebula) {
+                fn = (GetPlayerActorFn)GetProcAddress(hNebula, "?getPlayerActor@MarioAccess@@YAPAVMarioActor@@XZ");
+            }
+        }
+        /* Itanium mangling en nebula.dll también */
+        if (!fn) {
+            HMODULE hNebula = GetModuleHandleA("nebula");
+            if (hNebula) {
+                fn = (GetPlayerActorFn)GetProcAddress(hNebula, "_ZN11MarioAccess14getPlayerActorEv");
+            }
+        }
+        /* Finalmente, probar en smg_game.dll con todos los nombres */
+        if (!fn) {
+            HMODULE hGame = GetModuleHandleA("smg_game.dll");
+            if (!hGame) hGame = GetModuleHandleA("smg_game");
+            if (hGame) {
+                fn = (GetPlayerActorFn)GetProcAddress(hGame, "?getPlayerActor@MarioAccess@@YAPAVMarioActor@@XZ");
+                if (!fn) fn = (GetPlayerActorFn)GetProcAddress(hGame, "_ZN11MarioAccess14getPlayerActorEv");
+                if (!fn) fn = (GetPlayerActorFn)GetProcAddress(hGame, "MarioAccess_getPlayerActor");
+            }
+        }
+    }
+    if (!fn) return nullptr;
+    return fn();
+}
+
+// ── Servicio de jugadores (slot LumaCore) ───────────────────────
+
+/*
+ * Slot del servicio de jugadores.
+ * LUMA_SERVICE vincula este símbolo a la tabla de imports de Nebula.
+ */
+static LumaPlayerService g_player_service = {
+    { 0 },
+    nullptr, nullptr, nullptr
+};
+
+// ── Callback NEBULA_MOD_EVENT_FRAME ──────────────────────────────
 
 /* Estado de conexión persistente entre frames. */
 static LumaActor g_remote_actor = nullptr;
@@ -170,7 +229,7 @@ static void on_frame(const void* data, void* user) {
         if (g_player_service.make) {
             LumaPlayerInit init = {};
             init.size = sizeof(LumaPlayerInit);
-            init.input = 1;   /* LUMA_PLAYER_INPUT_NONE — controlado por red */
+            init.input = LUMA_PLAYER_INPUT_NONE; /* controlado por red */
             init.pad = 0;
 
             if (local_actor) {
@@ -235,7 +294,7 @@ static void on_frame(const void* data, void* user) {
     }
 }
 
-/* ── Utilidades de argumentos ─────────────────────────────────── */
+// ── Utilidades de argumentos ─────────────────────────────────────
 
 static bool parse_args(int argc, char* argv[],
                        bool* out_host, uint16_t* out_port,
@@ -274,34 +333,41 @@ static bool parse_args(int argc, char* argv[],
     return (*out_port != 0);
 }
 
-/* ── Inicialización del mod ──────────────────────────────────── */
-
-static bool g_mod_init = false;
+// ── Inicialización del mod (extern "C" para enlazado con Nebula) ─
 
 extern "C" {
 
 /**
  * Nebula llama a esta función al cargar el mod.
  * Se usa para registrar servicios, hooks y callbacks.
+ *
+ * @param mod Puntero LumaMod provisto por el host Nebula.
+ * @return 0 en éxito, -1 en error.
  */
 LUMA_EXPORT int32_t nebula_mod_init_wrapper(const LumaMod* mod) {
-    if (g_mod_init) return 0;
+    (void)mod;
 
-    /* Leer argumentos de línea de comandos */
-    int argc;
-    char** argv = _getargv(&argc);
+    if (g_luma_mod_instance) return 0;
+
+    /* Guardar instancia LumaMod para nebula_mod_get_instance() */
+    g_luma_mod_instance = mod;
+
+    /* Obtener NebulaModApi dinámicamente */
+    init_nebula_api();
+
+    /* Leer argumentos de línea de comandos (MSVC __argc / __argv) */
+    extern int __argc;
+    extern char** __argv;
 
     bool host_mode = false;
     uint16_t port = 0;
     char remote_ip[64] = {};
 
-    if (!parse_args(argc, argv, &host_mode, &port, remote_ip, sizeof(remote_ip))) {
+    if (!parse_args(__argc, __argv, &host_mode, &port, remote_ip, sizeof(remote_ip))) {
         /* Sin argumentos: modo host por defecto en puerto 9000 */
         host_mode = true;
         port = 9000;
     }
-
-    _freeenvp(argv);
 
     /* Inicializar módulo de red */
     if (!starlight::net::starlight_net_init(host_mode, port, remote_ip)) {
@@ -310,13 +376,12 @@ LUMA_EXPORT int32_t nebula_mod_init_wrapper(const LumaMod* mod) {
     }
 
     /* Suscribirse al evento de frame */
-    nebula_mod_subscribe(0, on_frame, nullptr);
+    nebula_mod_subscribe(NEBULA_MOD_EVENT_FRAME, (void*)on_frame, nullptr);
     /*
      * NEBULA_MOD_EVENT_FRAME = 0 (primer evento en la enumeración).
      * El callback se ejecutará cada frame, antes del renderizado.
      */
 
-    g_mod_init = true;
     return 0;
 }
 

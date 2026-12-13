@@ -163,7 +163,7 @@ uint8_t player_count_active() {
 void starlight_player_frame() {
     if (!g_init) return;
 
-    uint32_t now = monotonic_ms();
+    (void)monotonic_ms();
 
     for (int i = 1; i < 4; ++i) {
         auto* p = &g_players[i];

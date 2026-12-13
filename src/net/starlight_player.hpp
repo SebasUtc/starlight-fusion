@@ -43,6 +43,7 @@ void player_update_remote(const PacketPlayerState* pkt);
 void player_update_remote_join(uint8_t id, const char* name);
 void player_mark_inactive();
 void player_set_action(int32_t action, int32_t flags);
+void player_set_local_state(const Vec3f& pos, const Vec3f& rot);
 void player_get_local_pos(Vec3f& out);
 void player_get_local_rot(Vec3f& out);
 PlayerData* player_get(uint8_t id);

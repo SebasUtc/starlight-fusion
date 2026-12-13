@@ -119,6 +119,12 @@ void player_set_action(int32_t action, int32_t flags) {
     g_players[0].flags = flags;
 }
 
+void player_set_local_state(const Vec3f& pos, const Vec3f& rot) {
+    if (!g_init) return;
+    g_players[0].current_pos = pos;
+    g_players[0].current_rot = rot;
+}
+
 void player_get_local_pos(Vec3f& out) {
     if (!g_init) { out = {0, 0, 0}; return; }
     out = g_players[0].current_pos;

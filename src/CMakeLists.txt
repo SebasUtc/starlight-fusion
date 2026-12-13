@@ -16,6 +16,7 @@ set(STARLIGHT_NET_SOURCES
     net/starlight_transport.cpp
     net/starlight_protocol.cpp
     net/starlight_player.cpp
+    starlight_main.cpp
 )
 
 add_library(StarlightNet STATIC ${STARLIGHT_NET_SOURCES})

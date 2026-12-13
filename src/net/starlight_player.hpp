@@ -33,7 +33,7 @@ struct PlayerData {
 struct InterpolationConfig {
     float lerp_speed = 8.0f;
     float timeout_ms = 3000;
-    float snap_threshold = 0.5f;
+    float snap_threshold = 400.0f;
 };
 
 void player_init(const InterpolationConfig& config);

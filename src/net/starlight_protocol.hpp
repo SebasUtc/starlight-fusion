@@ -70,6 +70,62 @@ struct PacketPlayerState {
 
     // Flags de estado (caminando, volando, etc.).
     int32_t    flags;
+
+    // Velocidad del actor (LiveActor.mVelocity) — para que el actor remoto
+    // se mueva/coja animaciones del propio motor sin depender solo del pos.
+    float      vel_x;
+    float      vel_y;
+    float      vel_z;
+
+    // Estado de animación derivado del local: 0=idle, 1=corriendo, 2=cae.
+    int32_t    anim_state;
+
+    /* ── Replicación directa de animación (estilo sm64coopdx) ──
+     * Nombre BCK de la animación activa del local (XanimePlayer::
+     * mCurrentBckName, p.ej. "基本"/"ジャンプ"/"落下"), en UTF-8.
+     * El receptor la aplica al puppet vía changeAnimation. */
+    char       anim_name[24];
+
+    /* Pesos de pista del blend activo (XanimePlayer.mWeights[4]). */
+    float      anim_weights[4];
+
+    /* El local está en el suelo (bit onGround de Mario.mMovementStates).
+     * El receptor lo sincroniza para que MarioAnimator::update() no
+     * cancele "ジャンプ"/"落下" en el aire. */
+    uint8_t    on_ground;
+
+    /* ── Refinamiento visual (fase 2) ──────────────────────────
+     * La serialización propaga sola vía sizeof; el receptor usa
+     * group_name si viene no vacío, con anim_name (BCK) de respaldo. */
+
+    /* Nombre del grupo de animación real (XanimeGroupInfo offset 0 →
+     * mParent.mAnimationName, p.ej. "スピン"/"しゃがみ"). changeAnimation
+     * lo trata como grupo primero (con fallback a BCK), así que replicar
+     * salto/giro/agacharse no exige hardcodear nombres. */
+    char       group_name[24];
+
+    /* Velocidad de animación del local (FrameCtrl.mRate, vía
+     * XanimePlayer.mFrameCtrl). Sin esto el puppet va en cámara lenta:
+     * MarioWalk::changeSpeed nunca corre del lado remoto. */
+    float      anim_rate;
+
+    /* Mario.mTargetWalkSpeedIndex (u8): índice del que MarioAnimator::
+     * update() deriva mWalkState. Se escribe sincronizado para que el
+     * puppet corra a la velocidad correcta del local. */
+    uint8_t    walk_speed_index;
+
+    /* Mario.mFrontVec / Mario.mHeadVec: orientación 3D del local. El
+     * receptor los copia para que el puppet mire/gle el mismo lado. */
+    float      front_x;
+    float      front_y;
+    float      front_z;
+    float      head_x;
+    float      head_y;
+    float      head_z;
+
+    /* Bit jumping de Mario::MovementStates: se sincroniza para que el
+     * receptor no cancele la animación de salto del puppet. */
+    uint8_t    jumping;
 };
 
 /** PKT_KEEP_ALIVE — Ping simple para mantener peer vivo. */

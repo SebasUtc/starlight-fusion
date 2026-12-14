@@ -326,9 +326,10 @@ static void send_local_state(const LumaMod* mod,
     pkt.reserved[1] = 0;
     pkt.reserved[2] = 0;
 
-    Vec3f pos, rot;
+    Vec3f pos, rot, vel;
     player_get_local_pos(pos);
     player_get_local_rot(rot);
+    player_get_local_velocity(vel);
 
     pkt.pos_x = pos.x;
     pkt.pos_y = pos.y;
@@ -336,14 +337,54 @@ static void send_local_state(const LumaMod* mod,
     pkt.rot_pitch = rot.x;
     pkt.rot_yaw = rot.y;
     pkt.rot_roll = rot.z;
+    pkt.vel_x = vel.x;
+    pkt.vel_y = vel.y;
+    pkt.vel_z = vel.z;
 
     PlayerData* local = player_get(static_cast<uint8_t>(s_local_player_id));
     if (local != nullptr) {
         pkt.action = local->action;
         pkt.flags = local->flags;
+        pkt.anim_state = local->anim_state;
+        /* Animación directa: copiar nombre BCK, pesos y suelo. */
+        copy_bytes(reinterpret_cast<uint8_t*>(pkt.anim_name),
+                   reinterpret_cast<const uint8_t*>(local->anim_name), 24);
+        for (int i = 0; i < 4; ++i) {
+            pkt.anim_weights[i] = local->anim_weights[i];
+        }
+        pkt.on_ground = local->on_ground;
+        /* Refinamiento visual (fase 2): grupo, rate, walk index,
+         * orientación 3D y jumping. */
+        copy_bytes(reinterpret_cast<uint8_t*>(pkt.group_name),
+                   reinterpret_cast<const uint8_t*>(local->group_name), 24);
+        pkt.anim_rate = local->anim_rate;
+        pkt.walk_speed_index = local->walk_speed_index;
+        pkt.front_x = local->front_vec.x;
+        pkt.front_y = local->front_vec.y;
+        pkt.front_z = local->front_vec.z;
+        pkt.head_x = local->head_vec.x;
+        pkt.head_y = local->head_vec.y;
+        pkt.head_z = local->head_vec.z;
+        pkt.jumping = local->jumping;
     } else {
         pkt.action = 0;
         pkt.flags = 0;
+        pkt.anim_state = 0;
+        pkt.anim_name[0] = '\0';
+        for (int i = 0; i < 4; ++i) {
+            pkt.anim_weights[i] = 0.0f;
+        }
+        pkt.on_ground = 1;
+        pkt.group_name[0] = '\0';
+        pkt.anim_rate = 1.0f;
+        pkt.walk_speed_index = 0;
+        pkt.front_x = 0.0f;
+        pkt.front_y = 0.0f;
+        pkt.front_z = 0.0f;
+        pkt.head_x = 0.0f;
+        pkt.head_y = 0.0f;
+        pkt.head_z = 0.0f;
+        pkt.jumping = 0;
     }
 
     uint8_t buffer[PACKET_MAX_SIZE];

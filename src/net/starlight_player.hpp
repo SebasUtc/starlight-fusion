@@ -30,9 +30,38 @@ struct PlayerData {
     Vec3f      current_rot;
     Vec3f      target_pos;
     Vec3f      target_rot;
+    Vec3f      velocity;          /* velocidad interpolada (mVelocity del actor) */
+    Vec3f      target_velocity;   /* velocidad del último paquete recibido */
     int32_t    action;
     int32_t    flags;
+    int32_t    anim_state;        /* 0=idle, 1=corriendo, 2=cae */
+    /* Replicación directa de animación: nombre BCK activo del emisor,
+     * pesos de blend y estado de suelo. */
+    char       anim_name[24];
+    float      anim_weights[4];
+    uint8_t    on_ground;
+    /* ── Refinamiento visual (fase 2) ── */
+    char       group_name[24];      /* nombre del grupo de animación real */
+    float      anim_rate;           /* velocidad de animación (FrameCtrl.mRate) */
+    uint8_t    walk_speed_index;    /* Mario.mTargetWalkSpeedIndex */
+    Vec3f      front_vec;           /* Mario.mFrontVec (orientación 3D) */
+    Vec3f      head_vec;            /* Mario.mHeadVec */
+    uint8_t    jumping;             /* bit Mario::MovementStates.jumping */
     uint32_t   last_seen;
+};
+
+/* Datos de animación que el jugador local registra cada frame (los
+ * empaqueta send_local_state en el PacketPlayerState). */
+struct LocalAnimData {
+    char     anim_name[24];       /* nombre BCK (respaldo) */
+    char     group_name[24];      /* nombre del grupo (preferido para changeAnimation) */
+    float    anim_weights[4];     /* pesos de blend del XanimePlayer */
+    float    anim_rate;           /* FrameCtrl.mRate del emisor */
+    uint8_t  on_ground;           /* bit onGround de mMovementStates */
+    uint8_t  walk_speed_index;    /* Mario.mTargetWalkSpeedIndex */
+    uint8_t  jumping;             /* bit jumping de mMovementStates */
+    Vec3f    front_vec;           /* Mario.mFrontVec */
+    Vec3f    head_vec;            /* Mario.mHeadVec */
 };
 
 struct InterpolationConfig {
@@ -87,6 +116,35 @@ void player_set_action(int32_t action, int32_t flags);
  * Establecer posición y rotación del jugador local (origen).
  */
 void player_set_local_state(const Vec3f& pos, const Vec3f& rot);
+
+/**
+ * Establecer la velocidad del jugador local (LiveActor.mVelocity).
+ */
+void player_set_local_velocity(const Vec3f& vel);
+
+/**
+ * Obtener la velocidad interpolada del jugador local.
+ */
+void player_get_local_velocity(Vec3f& out);
+
+/**
+ * Establecer el estado de animación del jugador local
+ * (0=idle, 1=corriendo, 2=cae).
+ */
+void player_set_local_anim(int32_t anim_state);
+
+/**
+ * Registrar los datos de animación directa del jugador local
+ * (nombre BCK + grupo, pesos, rate, suelo, jumping, orientación).
+ * send_local_state los vuelca en el PacketPlayerState.
+ */
+void player_set_local_anim_data(const LocalAnimData& data);
+
+/**
+ * Resetear world_synced de todos los jugadores (transición de escena:
+ * los actores remotos quedaron obsoletos y deben recrearse).
+ */
+void player_reset_world_sync();
 
 /**
  * Obtener posición interpolada actual del jugador local.

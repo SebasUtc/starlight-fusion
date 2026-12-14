@@ -21,3 +21,14 @@ refs/
 *.rvz 
 *.pak
 StarlightFusion.luma
+# Perfiles de prueba, partidas, logs y caches de Nebula
+test_profiles/
+*.cooked
+*.sav
+*.sav.*
+*.log
+
+# Compilaciones temporales
+build/
+.luma_builder/bin/
+.luma_builder/obj/

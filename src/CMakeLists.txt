@@ -1,6 +1,8 @@
 # Starlight Fusion — CMakeLists.txt (Sprint 1)
-# Compila el mod como DLL independiente (SHARED) para Nebula/LumaCore.
-# Requiere CMake 3.24+, C++20, Windows x64.
+# Compila el mod como DLL independiente (IMPORTABLE) para LumaCore / Nebula.
+# Freestanding: cero CRT, cero ws2_32 / kernel32, código autocontenido.
+# Toolchain: clang-cl (LLVM) en Windows — sin dependencias del SDK Windows.
+# Salida: code/windows-x64/mod.dll
 
 cmake_minimum_required(VERSION 3.24)
 project(StarlightFusion LANGUAGES CXX)
@@ -9,27 +11,51 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-add_compile_definitions(WIN32_LEAN_AND_MEAN
+# ── Freestanding: sin CRT, sin librerías del sistema ───────────────
+add_compile_definitions(
+    WIN32_LEAN_AND_MEAN
     _CRT_SECURE_NO_WARNINGS
     _WINSOCK_DEPRECATED_NO_WARNINGS
 )
 
-# ── Fuentes ───────────────────────────────────────────────────────
+# ── Compiler flags (compatible con clang-cl y MSVC) ──────────────
+# clang-cl usa sintaxis / de MSVC para opciones de compilación/link.
+# Las opciones específicas de clang se ponen con $<CXX_COMPILER_ID:Clang>
+add_compile_options(
+    /wd4201   # nonstandard extension: nameless struct/union (LUMA_FIELD)
+    /W4
+    /Od       # Debug por defecto; optimización se activa con Release
+)
+
+# Solo aplicar /Zc:preprocessor y /permissive- con MSVC (clang-cl no las necesita)
+target_compile_options(StarlightFusion PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/Zc:preprocessor>
+    $<$<CXX_COMPILER_ID:MSVC>:/permissive->
+)
+
+# ── Fuentes (sin starlight_transport.cpp) ────────────────────────
 set(STARLIGHT_SOURCES
     net/starlight_net.cpp
-    net/starlight_transport.cpp
     net/starlight_protocol.cpp
     net/starlight_player.cpp
     starlight_main.cpp
 )
 
-# ── DLL SHARED ───────────────────────────────────────────────────
+# ── DLL IMPORTABLE (sin punto de entrada CRT) ────────────────────
 add_library(StarlightFusion SHARED ${STARLIGHT_SOURCES})
 
-# Nombre del archivo de salida (sin prefijo "lib")
+# Nombre de salida: mod.dll (se copiará a code/windows-x64/mod.dll)
 set_target_properties(StarlightFusion PROPERTIES
-    OUTPUT_NAME "StarlightFusion"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin"
+    OUTPUT_NAME "mod"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../code/windows-x64"
+)
+
+# ── Linker flags (freestanding) ──────────────────────────────────
+# /ENTRY:luma_mod → punto de entrada personalizado (no CRT main)
+# /NODEFAULTLIB   → no link con ninguna librería del sistema/CRT
+target_link_options(StarlightFusion PRIVATE
+    /ENTRY:luma_mod
+    /NODEFAULTLIB
 )
 
 # ── Includes ─────────────────────────────────────────────────────
@@ -39,12 +65,7 @@ target_include_directories(StarlightFusion PUBLIC
     "D:/Mario galaxy multi dev/repos/nebula/native/petari/include"
 )
 
-# ── Linking ──────────────────────────────────────────────────────
-target_link_libraries(StarlightFusion PRIVATE ws2_32)
-
-# ── Compiler warnings ────────────────────────────────────────────
-target_compile_options(StarlightFusion PRIVATE /W4)
-
-# ── DLL entry point (LumaCore expects `luma_mod` to be exported) ─
-# starlight_main.cpp already contains the LUMA_MOD export macro.
-# No extra dllexport needed unless you add custom symbols.
+# ── Warnings como errores (solo release) ─────────────────────────
+target_compile_options(StarlightFusion PRIVATE
+    $<$<CONFIG:Release>:/WX>
+)

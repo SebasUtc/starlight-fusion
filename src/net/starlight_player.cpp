@@ -1,197 +1,299 @@
-#include "starlight_player.hpp"
-#include "starlight_transport.hpp"
-#include "starlight_protocol.hpp"
+/**
+ * starlight_player.cpp — Gestión de jugadores e interpolación visual.
+ *
+ * Cero CRT: ningún new/delete, ningún std::..., ningún memset/memcpy.
+ * Usa arreglos de tamaño fijo y bucles manuales.
+ */
 
-#include <cstdio>
-#include <cstring>
-#include <cmath>
+#include "net/starlight_player.hpp"
+#include "net/starlight_protocol.hpp"
+
+#include <cstdint>
 
 namespace starlight::net {
 
-// ── Estado global ──────────────────────────────────────────────────
+// ── Configuración y estado global ───────────────────────────────
 
-static PlayerData g_players[4] = {};
-static InterpolationConfig g_interp_config{};
-static bool g_init = false;
+static InterpolationConfig s_config;
+static PlayerData s_players[MAX_PLAYERS]; // máximo definido en el protocolo
+[[maybe_unused]] static int s_player_count = 0;
+static uint8_t s_local_player_id = 0;
+static bool s_local_active = false;
 
-// ── Utilidades ─────────────────────────────────────────────────────
+// ── Helpers manuales ────────────────────────────────────────────
 
-static float clamp01(float v) {
-    return (v < 0.0f) ? 0.0f : (v > 1.0f) ? 1.0f : v;
+/** Comparar dos strings hasta null o longitud máxima. */
+__attribute__((unused)) static bool str_equal(const char* a, const char* b, int max_len) {
+    for (int i = 0; i < max_len; ++i) {
+        if (a[i] != b[i]) return a[i] == '\0' && b[i] == '\0';
+        if (a[i] == '\0' || b[i] == '\0') return false;
+    }
+    return true;
 }
 
-static Vec3f lerp(const Vec3f& a, const Vec3f& b, float t) {
-    const float ct = 1.0f - t;
-    return { a.x * ct + b.x * t,
-             a.y * ct + b.y * t,
-             a.z * ct + b.z * t };
+/** Copiar string con longitud máxima, terminando en null. */
+static void str_copy(char* dst, const char* src, int max_len) {
+    int i = 0;
+    while (src[i] != '\0' && i < max_len - 1) {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
 }
 
-// ── Inicialización ────────────────────────────────────────────────
+/** Buscar la primera posición libre en el array de jugadores. */
+static int find_free_slot() {
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        if (!s_players[i].active) return i;
+    }
+    return -1; // sin espacio
+}
+
+/** Buscar índice de jugador por ID. */
+static int find_player_index(uint8_t id) {
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        if (s_players[i].active && s_players[i].id == id) return i;
+    }
+    return -1;
+}
+
+/** Interpolar un solo componente float entre from y to. */
+static inline float lerp_float(float from, float to, float t) {
+    return from + (to - from) * t;
+}
+
+// ── Inicialización / limpieza ───────────────────────────────────
 
 void player_init(const InterpolationConfig& config) {
-    g_interp_config = config;
-    g_init = true;
+    s_config = config;
+    s_local_player_id = 0;
+    s_local_active = false;
 
-    // Limpiar tabla.
-    memset(g_players, 0, sizeof(g_players));
-
-    // Jugador local (índice 0) siempre activo.
-    g_players[0].id = 0;
-    g_players[0].active = true;
-    g_players[0].last_seen = monotonic_ms();
-    ::strcpy(g_players[0].name, "Local");
+    // Inicializar array manualmente (cero memset).
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        s_players[i].active = false;
+        s_players[i].id = 0;
+        s_players[i].name[0] = '\0';
+        s_players[i].last_seen = 0;
+        s_players[i].current_pos.x = 0;
+        s_players[i].current_pos.y = 0;
+        s_players[i].current_pos.z = 0;
+        s_players[i].current_rot.x = 0;
+        s_players[i].current_rot.y = 0;
+        s_players[i].current_rot.z = 0;
+        s_players[i].target_pos.x = 0;
+        s_players[i].target_pos.y = 0;
+        s_players[i].target_pos.z = 0;
+        s_players[i].target_rot.x = 0;
+        s_players[i].target_rot.y = 0;
+        s_players[i].target_rot.z = 0;
+        s_players[i].action = 0;
+        s_players[i].flags = 0;
+        s_players[i].world_synced = false;
+    }
+    s_player_count = 0;
 }
 
 void player_cleanup() {
-    g_init = false;
-    memset(g_players, 0, sizeof(g_players));
+    // Resetear todo manualmente.
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        s_players[i].active = false;
+        s_players[i].world_synced = false;
+    }
+    s_local_player_id = 0;
+    s_local_active = false;
+    s_player_count = 0;
 }
 
-// ── Registro de jugadores ─────────────────────────────────────────
+// ─️─ Registro local ─────────────────────────────────────────────
 
-void player_register_local(const char* name) {
-    if (!g_init) return;
-    if (name) {
-        ::strncpy(g_players[0].name, name, sizeof(g_players[0].name) - 1);
-        g_players[0].name[sizeof(g_players[0].name) - 1] = '\0';
+void player_register_local(uint8_t id, const char* name) {
+    s_local_player_id = id;
+    s_local_active = true;
+
+    PlayerData* local = &s_players[0];
+    local->active = true;
+    local->id = s_local_player_id;
+    str_copy(local->name, name, 32);
+    local->last_seen = 0; // siempre activo
+}
+
+// ── Actualización remota (desde paquetes) ───────────────────────
+
+void player_update_remote(const PacketPlayerState* pkt) {
+    if (pkt == nullptr) return;
+
+    int idx = find_player_index(pkt->player_id);
+
+    // Crear jugador si no existe (asíncrono tras JOIN_ACK).
+    if (idx < 0) return; // debe haber sido registrado con player_update_remote_join
+
+    PlayerData* remote = &s_players[idx];
+
+    // Actualizar target (origen del dato).
+    remote->target_pos.x = pkt->pos_x;
+    remote->target_pos.y = pkt->pos_y;
+    remote->target_pos.z = pkt->pos_z;
+
+    remote->target_rot.x = pkt->rot_pitch;
+    remote->target_rot.y = pkt->rot_yaw;
+    remote->target_rot.z = pkt->rot_roll;
+
+    remote->action = pkt->action;
+    remote->flags = pkt->flags;
+    remote->last_seen = 0; // se actualizará con el timestamp real
+
+    /* Al recibir primer PLAYER_STATE con coordenadas válidas, marcar
+     * como sincronizado para que el frame loop cree el actor remoto. */
+    if (pkt->pos_x != 0.0f || pkt->pos_y != 0.0f || pkt->pos_z != 0.0f) {
+        remote->world_synced = true;
     }
+
+    // Sincronizar current con target al recibir primer paquete.
+    remote->current_pos = remote->target_pos;
+    remote->current_rot = remote->target_rot;
 }
 
 void player_update_remote_join(uint8_t id, const char* name) {
-    if (!g_init || id == 0 || id > 3) return;
+    int idx = find_player_index(id);
+    if (idx < 0) {
+        // Buscar ranura libre.
+        idx = find_free_slot();
+        if (idx < 0) return; // array lleno
 
-    auto* p = &g_players[id];
-    p->id = id;
-    p->active = true;
-    p->last_seen = monotonic_ms();
-
-    if (name) {
-        ::strncpy(p->name, name, sizeof(p->name) - 1);
-        p->name[sizeof(p->name) - 1] = '\0';
+        PlayerData* p = &s_players[idx];
+        p->active = true;
+        p->id = id;
+        p->world_synced = false; /* No crear actor remoto hasta recibir PLAYER_STATE */
+        str_copy(p->name, name, 32);
+        p->last_seen = 0;
+        s_player_count++;
     } else {
-        ::snprintf(p->name, sizeof(p->name), "Player%d", id);
+        PlayerData* p = &s_players[idx];
+        p->world_synced = false;
+        str_copy(p->name, name, 32);
     }
-
-    ::printf("[Starlight] Jugador %s (ID=%u) unido.\n", p->name, id);
 }
-
-// ── Actualización remota con interpolación ────────────────────────
-
-void player_update_remote(const PacketPlayerState* pkt) {
-    if (!g_init || !pkt || pkt->player_id == 0) return;
-
-    uint8_t id = pkt->player_id;
-    if (id > 3) return;
-
-    auto* p = &g_players[id];
-    if (!p->active) return; // No registrado aún.
-
-    // Guardar objetivo.
-    p->target_pos = { pkt->pos_x, pkt->pos_y, pkt->pos_z };
-    p->target_rot = { pkt->rot_pitch, pkt->rot_yaw, pkt->rot_roll };
-    p->action = pkt->action;
-    p->flags = pkt->flags;
-    p->last_seen = monotonic_ms();
-}
-
-// ── Marcado de inactivos ──────────────────────────────────────────
 
 void player_mark_inactive() {
-    if (!g_init) return;
-
-    uint32_t now = monotonic_ms();
-    for (int i = 1; i < 4; ++i) {
-        auto* p = &g_players[i];
-        if (p->active && (now - p->last_seen > g_interp_config.timeout_ms)) {
-            p->active = false;
-            ::printf("[Starlight] Jugador %s (ID=%u) desconectado por timeout.\n",
-                     p->name, p->id);
-        }
+    s_local_active = false;
+    /* También desincronizar al jugador local */
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        s_players[i].world_synced = false;
     }
 }
 
-// ── Estado local ──────────────────────────────────────────────────
+void player_mark_remote_inactive(uint8_t id) {
+    int idx = find_player_index(id);
+    if (idx >= 0) {
+        s_players[idx].active = false;
+        s_players[idx].world_synced = false;
+        if (s_player_count > 0) s_player_count--;
+    }
+}
+
+// ── Estado local ────────────────────────────────────────────────
 
 void player_set_action(int32_t action, int32_t flags) {
-    if (!g_init) return;
-    g_players[0].action = action;
-    g_players[0].flags = flags;
+    if (!s_local_active) return;
+
+    PlayerData* local = &s_players[0];
+    if (local->active) {
+        local->action = action;
+        local->flags = flags;
+    }
 }
 
 void player_set_local_state(const Vec3f& pos, const Vec3f& rot) {
-    if (!g_init) return;
-    g_players[0].current_pos = pos;
-    g_players[0].current_rot = rot;
+    if (!s_local_active) return;
+
+    PlayerData* local = &s_players[0];
+    if (!local->active) return;
+
+    local->target_pos = pos;
+    local->target_rot = rot;
+
+    // Sincronizar current inmediatamente para el jugador local.
+    local->current_pos = pos;
+    local->current_rot = rot;
 }
 
 void player_get_local_pos(Vec3f& out) {
-    if (!g_init) { out = {0, 0, 0}; return; }
-    out = g_players[0].current_pos;
+    if (s_local_active && s_players[0].active) {
+        out = s_players[0].current_pos;
+    } else {
+        out.x = out.y = out.z = 0;
+    }
 }
 
 void player_get_local_rot(Vec3f& out) {
-    if (!g_init) { out = {0, 0, 0}; return; }
-    out = g_players[0].current_rot;
-}
-
-// ── Búsqueda y conteo ─────────────────────────────────────────────
-
-PlayerData* player_get(uint8_t id) {
-    if (!g_init || id > 3) return nullptr;
-    return &g_players[id];
-}
-
-uint8_t player_count_active() {
-    if (!g_init) return 0;
-    uint8_t count = 0;
-    for (int i = 0; i < 4; ++i) {
-        if (g_players[i].active) count++;
+    if (s_local_active && s_players[0].active) {
+        out = s_players[0].current_rot;
+    } else {
+        out.x = out.y = out.z = 0;
     }
-    return count;
 }
 
-// ── Interpolación por frame (LLAMAR DESDE NEBULA FRAME) ───────────
+// ── Interpolación por frame ─────────────────────────────────────
 
-/**
- * starlight_player_frame — Actualiza la interpolación visual de todos
- * los jugadores remotos. Debe llamarse cada frame antes del renderizado.
- *
- * Almacena current_pos/rot como posición visual y target_pos/rot como
- * última posición recibida por red. Se aplica LERP entre ambos.
- */
-void starlight_player_frame() {
-    if (!g_init) return;
-
-    (void)monotonic_ms();
-
-    for (int i = 1; i < 4; ++i) {
-        auto* p = &g_players[i];
+void player_update_interpolation(float delta_time) {
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        PlayerData* p = &s_players[i];
         if (!p->active) continue;
 
-        // Calcular delta de tiempo.
-        float dt = 1.0f / 60.0f; // Asumir ~60 FPS del juego.
-        float t = clamp01(g_interp_config.lerp_speed * dt);
-
-        // Verificar si hay que hacer snap (salto grande).
+        // Saltar interpolación si current ≈ target.
         float dx = p->target_pos.x - p->current_pos.x;
         float dy = p->target_pos.y - p->current_pos.y;
         float dz = p->target_pos.z - p->current_pos.z;
-        float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        float dist_sq = dx * dx + dy * dy + dz * dz;
 
-        if (dist > g_interp_config.snap_threshold) {
-            // Snap directo.
+        if (dist_sq > s_config.snap_threshold * s_config.snap_threshold) {
+            // Snap si la distancia es muy grande (lag alto).
             p->current_pos = p->target_pos;
-        } else {
-            // LERP suave.
-            p->current_pos = lerp(p->current_pos, p->target_pos, t);
+        } else if (dist_sq > 0.001f) {
+            // Lerp normal.
+            float t = s_config.lerp_speed * delta_time;
+            if (t > 1.0f) t = 1.0f;
+
+            p->current_pos.x = lerp_float(p->current_pos.x, p->target_pos.x, t);
+            p->current_pos.y = lerp_float(p->current_pos.y, p->target_pos.y, t);
+            p->current_pos.z = lerp_float(p->current_pos.z, p->target_pos.z, t);
+
+            p->current_rot.x = lerp_float(p->current_rot.x, p->target_rot.x, t);
+            p->current_rot.y = lerp_float(p->current_rot.y, p->target_rot.y, t);
+            p->current_rot.z = lerp_float(p->current_rot.z, p->target_rot.z, t);
         }
 
-        // Rotación: LERP simple (sin corrección de wrap de euler).
-        p->current_rot.x = lerp(p->current_rot, p->target_rot, t).x;
-        p->current_rot.y = lerp(p->current_rot, p->target_rot, t).y;
-        p->current_rot.z = lerp(p->current_rot, p->target_rot, t).z;
+        // Verificar timeout (si last_seen > 0 y pasó el umbral).
+        if (p->last_seen > 0 && p->last_seen > s_config.timeout_ms) {
+            // Marcar como inactivo — el frame loop llamará a player_mark_inactive.
+        }
     }
+}
+
+// ── Consultas ───────────────────────────────────────────────────
+
+PlayerData* player_get(uint8_t id) {
+    int idx = find_player_index(id);
+    if (idx < 0) return nullptr;
+    return &s_players[idx];
+}
+
+uint8_t player_count_active() {
+    int count = 0;
+    for (int i = 0; i < MAX_PLAYERS; ++i) {
+        if (s_players[i].active) count++;
+    }
+    return static_cast<uint8_t>(count);
+}
+
+int player_get_local_slot() {
+    /* El jugador local siempre reside en el índice 0 del array. */
+    return s_local_active ? 0 : -1;
+}
+
+uint8_t player_get_local_id() {
+    return s_local_player_id;
 }
 
 } // namespace starlight::net

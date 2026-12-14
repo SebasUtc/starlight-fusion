@@ -4,58 +4,123 @@
  * starlight_protocol.hpp — Definiciones y serialización de paquetes.
  *
  * PKT_JOIN, PKT_JOIN_ACK, PKT_PLAYER_STATE, PKT_KEEP_ALIVE.
+ *
+ * Cero dependencias de CRT ni Winsock: todos los tipos son POD
+ * con alineación explícita via packed attribute.
  */
 
-#include <winsock2.h>
 #include <cstdint>
 
 namespace starlight::net {
+
+// ── Tipos de paquete ────────────────────────────────────────────
 
 enum class PacketType : uint8_t {
     JOIN         = 0x01,
     JOIN_ACK     = 0x02,
     PLAYER_STATE = 0x10,
     KEEP_ALIVE   = 0x20,
+    DISCONNECT   = 0x30,
 };
 
+// ── Paquetes empaquetados ───────────────────────────────────────
+
 #pragma pack(push, 1)
+
+/** PKT_JOIN — Cliente se une al servidor. */
 struct PacketJoin {
-    PacketType type   = PacketType::JOIN;
+    PacketType type    = PacketType::JOIN;
     uint8_t    player_id;
     uint8_t    name_len;
+    uint16_t   reserved;
     char       name[32];
 };
 
+/** PKT_JOIN_ACK — Servidor confirma la unión. */
 struct PacketJoinAck {
-    PacketType type     = PacketType::JOIN_ACK;
+    PacketType type       = PacketType::JOIN_ACK;
     uint8_t    player_id;
     uint8_t    player_count;
-    uint8_t    reserved;
+    uint8_t    reserved[2];
 };
 
+/**
+ * PKT_PLAYER_STATE — Estado de posición/rotación/acción.
+ *
+ * Todos los vectores se envían como float IEEE-754 sin compresión.
+ * Se usa en el bucle de estado (60 Hz objetivo).
+ */
 struct PacketPlayerState {
     PacketType type       = PacketType::PLAYER_STATE;
     uint8_t    player_id;
-    uint8_t    reserved;
-    int16_t    pad[2];
-    float      pos_x, pos_y, pos_z;
-    float      rot_pitch, rot_yaw, rot_roll;
+    uint8_t    reserved[3];
+
+    // Posición (Vec3<f32>)
+    float      pos_x;
+    float      pos_y;
+    float      pos_z;
+
+    // Rotación (Vec3<f32>) — pitch, yaw, roll en radianes.
+    float      rot_pitch;
+    float      rot_yaw;
+    float      rot_roll;
+
+    // Acción del personaje (enum LUMAACTOR_STATE mapeado).
     int32_t    action;
+
+    // Flags de estado (caminando, volando, etc.).
     int32_t    flags;
 };
 
+/** PKT_KEEP_ALIVE — Ping simple para mantener peer vivo. */
 struct PacketKeepAlive {
     PacketType type   = PacketType::KEEP_ALIVE;
     uint8_t    player_id;
     uint8_t    reserved[3];
 };
+
+/** PKT_DISCONNECT — Notificación de salida limpia. */
+struct PacketDisconnect {
+    PacketType type   = PacketType::DISCONNECT;
+    uint8_t    player_id;
+    uint8_t    reserved[3];
+};
+
 #pragma pack(pop)
 
-using PacketHandler = void (*)(const uint8_t* data, int length, const sockaddr_in& from);
+// ── Constantes de protocolo ─────────────────────────────────────
 
-void protocol_dispatch(const uint8_t* data, int length,
-                       const sockaddr_in& from, PacketHandler handler);
+static constexpr int PACKET_MAX_SIZE = 1500; // MTU estándar
+
+/**
+ * Obtener el tamaño en bytes de un paquete por su tipo.
+ */
+int protocol_packet_size(PacketType type);
+
+/**
+ * Validar que el encabezado del paquete coincide con los bytes recibidos.
+ */
+bool protocol_validate_header(const uint8_t* data, int length);
+
+/**
+ * Serializar un PacketPlayerState a un buffer de bytes.
+ *
+ * @return longitud escrita, o 0 si out_size es insuficiente.
+ */
 int protocol_serialize_player_state(const PacketPlayerState* pkt,
                                     uint8_t* out, int out_size);
+
+/**
+ * Deserializar un PacketPlayerState desde un buffer de bytes.
+ *
+ * @return puntero al struct deserializado (buffer interno estático), o nullptr.
+ */
+const PacketPlayerState* protocol_deserialize_player_state(
+    const uint8_t* data, int length);
+
+/**
+ * Obtener el tipo de paquete desde el primer byte.
+ */
+PacketType protocol_parse_type(const uint8_t* data, int length);
 
 } // namespace starlight::net

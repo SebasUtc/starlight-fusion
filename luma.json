@@ -1,15 +1,70 @@
 {
-  "format": 5,
+  "format": "1.0",
   "id": "starlight-fusion",
   "version": "0.1.0",
   "name": "Starlight Fusion",
+  "summary": "Online multiplayer prototype for Super Mario Galaxy on Nebula.",
   "text": {
-    "en": "Starlight Fusion",
-    "es": "Starlight Fusion"
+    "UsEnglish": {
+      "name": "Starlight Fusion",
+      "summary": "Online multiplayer prototype for Super Mario Galaxy on Nebula.",
+      "options": {
+        "is_host": { "name": "Host mode" },
+        "remote_ip": { "name": "Remote IP" },
+        "port": { "name": "Port" }
+      }
+    },
+    "UsSpanish": {
+      "name": "Starlight Fusion",
+      "summary": "Prototipo multijugador en l\u00ednea para Super Mario Galaxy en Nebula.",
+      "options": {
+        "is_host": { "name": "Modo anfitri\u00f3n" },
+        "remote_ip": { "name": "IP remota" },
+        "port": { "name": "Puerto" }
+      }
+    }
   },
-  "authors": ["Starlight Fusion Team"],
+  "authors": [
+    "Starlight Fusion Team"
+  ],
   "game": {
-    "id": "RMG"
+    "id": "RMG",
+    "regions": [
+      "RMGE01",
+      "RMGP01",
+      "RMGJ01"
+    ]
   },
-  "needs": []
+  "permissions": [
+    { "name": "net.local", "why": "Requires access to the local network." }
+  ],
+  "code": {
+    "platforms": [
+      "windows-x64"
+    ]
+  },
+  "options": [
+    {
+      "key": "is_host",
+      "kind": "toggle",
+      "default": false,
+      "name": "Host mode"
+    },
+    {
+      "key": "remote_ip",
+      "kind": "text",
+      "default": "127.0.0.1",
+      "max_length": 64,
+      "name": "Remote IP"
+    },
+    {
+      "key": "port",
+      "kind": "number",
+      "default": 9000,
+      "min": 1024,
+      "max": 65535,
+      "step": 1,
+      "name": "Port"
+    }
+  ]
 }

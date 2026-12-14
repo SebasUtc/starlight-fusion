@@ -108,6 +108,17 @@ static int32_t s_remote_anim_state[starlight::net::MAX_PLAYERS] = { -1, -1, -1, 
  * solo invoca changeAnimation cuando el nombre cambia). */
 static char s_remote_anim_name[starlight::net::MAX_PLAYERS][24] = {};
 
+/* onGround anterior de cada actor remoto: la transición 0→1 (aterrizaje)
+ * fuerza "基本" en el puppet si sigue en una pose aérea/de aterrizaje y el
+ * emisor ya está en "基本", para que mWeights[0..3] vuelvan a mover las
+ * piernas de inmediato y no se quede deslizando en pose fija. */
+static bool s_remote_was_airborne[starlight::net::MAX_PLAYERS] = { false, false, false, false };
+
+/* Log temporal de diagnóstico: último grupo/nombre enviado por el emisor.
+ * Solo se loguea cuando CAMBIA, para ver la secuencia exacta de nombres
+ * durante saltos y aterrizajes sin inundar el log (60 Hz). */
+static char s_last_sent_anim[24] = {};
+
 /* ── Estado de interpolación de tiempo ───────────────────────── */
 
 static float s_dt = 1.0f / 60.0f;
@@ -210,16 +221,20 @@ static inline bool remote_anim_safe(MarioActor* actor) {
 }
 
 /* Invocar MarioActor::changeAnimation(name) con validación estricta.
- * name: puntero a cadena UTF-8 ("基本", "ジャンプ", "落下"). */
-static inline void remote_change_anim(MarioActor* actor, const char* name) {
-    if (s_change_anim_fn == nullptr || name == nullptr) return;
-    if (!remote_anim_safe(actor)) return;
+ * name: puntero a cadena UTF-8 ("基本", "ジャンプ", "落下"). Devuelve true
+ * solo si la invocación se ejecutó (función resuelta + actor seguro); el
+ * receptor actualiza su caché de nombre SOLO con true, así un fallo
+ * transitorio (puppet aún no inicializado) reintenta en el frame siguiente. */
+static inline bool remote_change_anim(MarioActor* actor, const char* name) {
+    if (s_change_anim_fn == nullptr || name == nullptr) return false;
+    if (!remote_anim_safe(actor)) return false;
     void* args[3];
     args[0] = actor;
     args[1] = const_cast<char**>(&name);
     const char* second = nullptr;  // parámetro opcional (default nullptr)
     args[2] = const_cast<char**>(&second);
     s_change_anim_fn->invoke(args, nullptr);
+    return true;
 }
 
 /* ── Helpers de replicación directa de animación ──────────────── */
@@ -382,6 +397,27 @@ static inline bool sf_str_equal24(const char* a, const char* b) {
     return true;
 }
 
+/* ¿El nombre de grupo es una animación aérea o de aterrizaje? La lista
+ * proviene de los nombres reales volcados en host.log/client.log (grp=).
+ * Se usa para decidir cuándo reafirmar el pose del emisor y cuándo forzar
+ * "基本" al aterrizar. */
+static inline bool is_air_or_landing_anim(const char* name) {
+    if (name == nullptr || name[0] == '\0') return false;
+    static const char* const kAirAnims[] = {
+        "ジャンプ", "ジャンプB", "ジャンプC",  /* saltos normal/largo/lado */
+        "しゃがみジャンプ",                  /* backflip */
+        "落下",                             /* caída libre */
+        "空中ひねり",                       /* giro en el aire */
+        "着地", "着地B", "着地C",           /* aterrizajes */
+        "着地ターン", "着地幅とび", "すべり着地",
+        "ハード着地", "逆着地", "ショート着地",
+    };
+    for (size_t i = 0; i < sizeof(kAirAnims) / sizeof(kAirAnims[0]); ++i) {
+        if (sf_str_equal24(name, kAirAnims[i])) return true;
+    }
+    return false;
+}
+
 /* ── Callback de tiempo (LumaTimeService::on_frame) ──────────── */
 
 static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
@@ -424,6 +460,7 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
             s_remote_actors[slot] = nullptr;
             s_remote_anim_state[slot] = -1;
             s_remote_anim_name[slot][0] = '\0';
+            s_remote_was_airborne[slot] = false;
         }
         /* Resetear world_synced: el próximo PLAYER_STATE hará snap y
          * make() recreará los actores en la escena activa. */
@@ -518,6 +555,37 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                 data.head_vec.x = lhv->x;
                 data.head_vec.y = lhv->y;
                 data.head_vec.z = lhv->z;
+            }
+
+            /* ── Log temporal compacto: solo cuando cambia el nombre ──
+             * Permite ver la secuencia exacta de grupos/BCK durante
+             * saltos y aterrizajes (ジャンプ→落下→着地→基本, 幅とび,
+             * しゃがみジャンプ...) sin inundar el log a 60 Hz. */
+            const char* sent = data.group_name[0] != '\0'
+                                   ? data.group_name
+                                   : data.anim_name;
+            if (sent[0] != '\0' && !sf_str_equal24(sent, s_last_sent_anim)) {
+                sf_strncpy24(s_last_sent_anim, sent);
+                if (core->log != nullptr) {
+                    char msg[128];
+                    int p = 0;
+                    const char* pre = "[starlight] grp=";
+                    while (*pre != '\0' && p < 127) { msg[p++] = *pre++; }
+                    const char* nm = sent;
+                    while (*nm != '\0' && p < 90) { msg[p++] = *nm++; }
+                    const char* mid = " bck=";
+                    while (*mid != '\0' && p < 127) { msg[p++] = *mid++; }
+                    const char* bk = data.anim_name;
+                    while (*bk != '\0' && p < 115) { msg[p++] = *bk++; }
+                    msg[p++] = ' ';
+                    msg[p++] = 'o'; msg[p++] = 'g'; msg[p++] = '=';
+                    msg[p++] = data.on_ground ? '1' : '0';
+                    msg[p++] = ' ';
+                    msg[p++] = 'j'; msg[p++] = 'm'; msg[p++] = 'p'; msg[p++] = '=';
+                    msg[p++] = data.jumping ? '1' : '0';
+                    msg[p] = '\0';
+                    core->log(s_mod, msg);
+                }
             }
 
             starlight::net::player_set_local_anim_data(data);
@@ -651,6 +719,10 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                          * puppet nace con su animación default, no con la
                          * del emisor. */
                         s_remote_anim_name[slot][0] = '\0';
+                        /* Nace en el aire si el remoto viene cayendo; si
+                         * nace en el suelo, no disparar el aterrizaje
+                         * limpio (ya está en "基本" de fábrica). */
+                        s_remote_was_airborne[slot] = pdata->on_ground == 0;
                     }
                 } else {
                     /* Actor ya existe — actualizar posición/rotación/velocidad
@@ -706,7 +778,29 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                     /* onGround: sincroniza el bit de mMovementStates para
                      * que MarioAnimator::update() no cancele la animación
                      * aérea del puppet. */
-                    actor_set_on_ground_bit(ractor, pdata->on_ground != 0);
+                    const bool r_on_ground = pdata->on_ground != 0;
+                    actor_set_on_ground_bit(ractor, r_on_ground);
+
+                    /* ── Aterrizaje (transición aire→suelo, sin skate) ───
+                     * Si el puppet sigue en una pose aérea/de aterrizaje y
+                     * el emisor ya volvió a "基本", se fuerza "基本" para que
+                     * mWeights[0..3] muevan las piernas de inmediato (si no,
+                     * desliza en pose fija). Se resetea además el nombre
+                     * cacheado para que el bloque de abajo reaplique YA el
+                     * grupo+pesos reales del emisor este frame. */
+                    if (s_remote_was_airborne[slot] && r_on_ground) {
+                        const char* cur_grp = actor_current_group_name(ractor);
+                        if (is_air_or_landing_anim(cur_grp)) {
+                            const bool remote_on_bas =
+                                pdata->group_name[0] == '\0' ||
+                                sf_str_equal24(pdata->group_name, "基本");
+                            if (remote_on_bas) {
+                                remote_change_anim(ractor, "基本");
+                            }
+                        }
+                        s_remote_anim_name[slot][0] = '\0';
+                    }
+                    s_remote_was_airborne[slot] = !r_on_ground;
 
                     /* jumping: mismo motivo que onGround — el motor puede
                      * cancelar la animación aérea del puppet si el bit
@@ -762,28 +856,40 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                         rh->z = pdata->head_vec.z;
                     }
 
-                    /* changeAnimation solo cuando el nombre cambia. Se
-                     * prefiere el nombre de GRUPO (changeAnimation lo
-                     * trata primero, con fallback a BCK): así salto/giro/
-                     * agacharse se replican sin hardcodear nombres. El
-                     * BCK queda de respaldo si el grupo viene vacío.
-                     * (validación estricta de punteros dentro de
-                     * remote_change_anim → remote_anim_safe). */
+                    /* changeAnimation con doble verificación: se prefiere el
+                     * nombre de GRUPO (changeAnimation lo trata primero, con
+                     * fallback a BCK): así salto/giro/agacharse se replican
+                     * sin hardcodear nombres. El BCK queda de respaldo si el
+                     * grupo viene vacío. Se invoca si `want` difiere del
+                     * nombre cacheado O del grupo activo REAL del puppet:
+                     * la máquina de estados propia del puppet (controlMain,
+                     * input NONE) puede pisar/revertir la animación aérea a
+                     * "基本" entre frames, y sin esta segunda comprobación el
+                     * pose del emisor nunca se reafirma. La caché solo se
+                     * actualiza si remote_change_anim devuelve true (fallo
+                     * transitorio → reintento en el frame siguiente). */
                     const char* want =
                         pdata->group_name[0] != '\0'
                             ? pdata->group_name
                             : pdata->anim_name;
-                    if (want[0] != '\0' &&
-                        !sf_str_equal24(want, s_remote_anim_name[slot])) {
-                        remote_change_anim(ractor, want);
-                        sf_strncpy24(s_remote_anim_name[slot], want);
-                        /* Mantener anim_state coherente para el logging. */
-                        if (sf_str_equal24(pdata->anim_name, "ジャンプ") ||
-                            sf_str_equal24(pdata->anim_name, "ジャンプC") ||
-                            sf_str_equal24(pdata->anim_name, "落下")) {
-                            s_remote_anim_state[slot] = 2;
-                        } else {
-                            s_remote_anim_state[slot] = 0;
+                    if (want[0] != '\0') {
+                        const char* cur_grp = actor_current_group_name(ractor);
+                        const bool need_apply =
+                            !sf_str_equal24(want, s_remote_anim_name[slot]) ||
+                            (cur_grp != nullptr &&
+                             !sf_str_equal24(want, cur_grp));
+                        if (need_apply) {
+                            if (remote_change_anim(ractor, want)) {
+                                sf_strncpy24(s_remote_anim_name[slot], want);
+                            }
+                            /* Mantener anim_state coherente para el logging. */
+                            if (sf_str_equal24(pdata->anim_name, "ジャンプ") ||
+                                sf_str_equal24(pdata->anim_name, "ジャンプC") ||
+                                sf_str_equal24(pdata->anim_name, "落下")) {
+                                s_remote_anim_state[slot] = 2;
+                            } else {
+                                s_remote_anim_state[slot] = 0;
+                            }
                         }
                     }
                 }
@@ -953,7 +1059,9 @@ static int32_t starlight_start(const LumaCore* core, const LumaMod* self) {
         s_remote_actors[i] = nullptr;
         s_remote_anim_state[i] = -1;
         s_remote_anim_name[i][0] = '\0';
+        s_remote_was_airborne[i] = false;
     }
+    s_last_sent_anim[0] = '\0';
 
     /* ── Registrar callback de tiempo (on_frame) ───────────── */
     if (s_time_service != nullptr && s_time_service->on_frame != nullptr) {
@@ -996,7 +1104,9 @@ static void starlight_stop(void) {
         s_remote_actors[i] = nullptr;
         s_remote_anim_state[i] = -1;
         s_remote_anim_name[i][0] = '\0';
+        s_remote_was_airborne[i] = false;
     }
+    s_last_sent_anim[0] = '\0';
 }
 
 /* ── Tabla de imports ────────────────────────────────────────── */

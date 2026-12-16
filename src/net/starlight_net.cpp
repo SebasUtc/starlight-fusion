@@ -350,7 +350,7 @@ static void send_local_state(const LumaMod* mod,
         pkt.anim_state = local->anim_state;
         /* Animación directa: copiar nombre BCK, pesos y suelo. */
         copy_bytes(reinterpret_cast<uint8_t*>(pkt.anim_name),
-                   reinterpret_cast<const uint8_t*>(local->anim_name), 24);
+                   reinterpret_cast<const uint8_t*>(local->anim_name), 48);
         for (int i = 0; i < 4; ++i) {
             pkt.anim_weights[i] = local->anim_weights[i];
         }
@@ -358,7 +358,7 @@ static void send_local_state(const LumaMod* mod,
         /* Refinamiento visual (fase 2): grupo, rate, walk index,
          * orientación 3D y jumping. */
         copy_bytes(reinterpret_cast<uint8_t*>(pkt.group_name),
-                   reinterpret_cast<const uint8_t*>(local->group_name), 24);
+                   reinterpret_cast<const uint8_t*>(local->group_name), 48);
         pkt.anim_rate = local->anim_rate;
         pkt.anim_frame = local->anim_frame;
         pkt.walk_speed_index = local->walk_speed_index;

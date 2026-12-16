@@ -90,7 +90,7 @@ struct PacketPlayerState {
      * Nombre BCK de la animación activa del local (XanimePlayer::
      * mCurrentBckName, p.ej. "基本"/"ジャンプ"/"落下"), en UTF-8.
      * El receptor la aplica al puppet vía changeAnimation. */
-    char       anim_name[24];
+    char       anim_name[48];
 
     /* Pesos de pista del blend activo (XanimePlayer.mWeights[4]). */
     float      anim_weights[4];
@@ -108,7 +108,7 @@ struct PacketPlayerState {
      * mParent.mAnimationName, p.ej. "スピン"/"しゃがみ"). changeAnimation
      * lo trata como grupo primero (con fallback a BCK), así que replicar
      * salto/giro/agacharse no exige hardcodear nombres. */
-    char       group_name[24];
+    char       group_name[48];
 
     /* Rotación 3x3 (mMtx[0..2][0..2]) de MarioActor::mBaseMtx del
      * emisor. Durante acciones aéreas congeladas el receptor la copia

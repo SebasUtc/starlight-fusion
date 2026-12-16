@@ -177,7 +177,7 @@ void player_update_remote(const PacketPlayerState* pkt) {
     remote->anim_state = pkt->anim_state;
 
     /* Animación directa: nombre BCK, pesos de blend y suelo. */
-    str_copy(remote->anim_name, pkt->anim_name, 24);
+    str_copy(remote->anim_name, pkt->anim_name, 48);
     remote->anim_weights[0] = pkt->anim_weights[0];
     remote->anim_weights[1] = pkt->anim_weights[1];
     remote->anim_weights[2] = pkt->anim_weights[2];
@@ -187,7 +187,7 @@ void player_update_remote(const PacketPlayerState* pkt) {
     /* Refinamiento visual (fase 2): grupo, rate, walk index, orientación
      * 3D y bit jumping. Se propagan tal cual; el receptor los aplica al
      * puppet cada frame. */
-    str_copy(remote->group_name, pkt->group_name, 24);
+    str_copy(remote->group_name, pkt->group_name, 48);
     remote->anim_rate = pkt->anim_rate;
     remote->anim_frame = pkt->anim_frame;
     remote->walk_speed_index = pkt->walk_speed_index;
@@ -346,8 +346,8 @@ void player_set_local_anim_data(const LocalAnimData& data) {
     if (!s_local_active) return;
     PlayerData* local = &s_players[0];
     if (!local->active) return;
-    str_copy(local->anim_name, data.anim_name, 24);
-    str_copy(local->group_name, data.group_name, 24);
+    str_copy(local->anim_name, data.anim_name, 48);
+    str_copy(local->group_name, data.group_name, 48);
     local->anim_weights[0] = data.anim_weights[0];
     local->anim_weights[1] = data.anim_weights[1];
     local->anim_weights[2] = data.anim_weights[2];

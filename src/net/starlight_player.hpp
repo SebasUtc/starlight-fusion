@@ -37,11 +37,11 @@ struct PlayerData {
     int32_t    anim_state;        /* 0=idle, 1=corriendo, 2=cae */
     /* Replicación directa de animación: nombre BCK activo del emisor,
      * pesos de blend y estado de suelo. */
-    char       anim_name[24];
+    char       anim_name[48];
     float      anim_weights[4];
     uint8_t    on_ground;
     /* ── Refinamiento visual (fase 2) ── */
-    char       group_name[24];      /* nombre del grupo de animación real */
+    char       group_name[48];      /* nombre del grupo de animación real */
     float      anim_rate;           /* velocidad de animación (FrameCtrl.mRate) */
     float      anim_frame;          /* frame actual (FrameCtrl.mFrame) */
     uint8_t    walk_speed_index;    /* Mario.mTargetWalkSpeedIndex */
@@ -62,8 +62,8 @@ struct PlayerData {
 /* Datos de animación que el jugador local registra cada frame (los
  * empaqueta send_local_state en el PacketPlayerState). */
 struct LocalAnimData {
-    char     anim_name[24];       /* nombre BCK (respaldo) */
-    char     group_name[24];      /* nombre del grupo (preferido para changeAnimation) */
+    char     anim_name[48];       /* nombre BCK (respaldo) */
+    char     group_name[48];      /* nombre del grupo (preferido para changeAnimation) */
     float    anim_weights[4];     /* pesos de blend del XanimePlayer */
     float    anim_rate;           /* FrameCtrl.mRate del emisor */
     float    anim_frame;          /* FrameCtrl.mFrame del emisor */

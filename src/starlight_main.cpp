@@ -152,7 +152,7 @@ static int32_t s_remote_anim_state[starlight::net::MAX_PLAYERS] = { -1, -1, -1, 
 
 /* Último nombre BCK aplicado a cada actor remoto (la replicación directa
  * solo invoca changeAnimation cuando el nombre cambia). */
-static char s_remote_anim_name[starlight::net::MAX_PLAYERS][24] = {};
+static char s_remote_anim_name[starlight::net::MAX_PLAYERS][48] = {};
 
 /* onGround anterior de cada actor remoto: la transición 0→1 (aterrizaje)
  * fuerza "基本" en el puppet si sigue en una pose aérea/de aterrizaje y el
@@ -160,15 +160,20 @@ static char s_remote_anim_name[starlight::net::MAX_PLAYERS][24] = {};
  * piernas de inmediato y no se quede deslizando en pose fija. */
 static bool s_remote_was_airborne[starlight::net::MAX_PLAYERS] = { false, false, false, false };
 
+/* Rotación 3x3 suavizada (9 floats) por slot para mForcedBaseMtx: se
+ * lerp alfa=0.45 hacia la rotación del emisor a 60 Hz y se
+ * re-ortonormaliza, evitando el salto de los paquetes a ~20 Hz. */
+static float s_smooth_rot[starlight::net::MAX_PLAYERS][9] = {};
+
 /* Log temporal de diagnóstico: último grupo/nombre enviado por el emisor.
  * Solo se loguea cuando CAMBIA, para ver la secuencia exacta de nombres
  * durante saltos y aterrizajes sin inundar el log (60 Hz). */
-static char s_last_sent_anim[24] = {};
+static char s_last_sent_anim[48] = {};
 
 /* Log RX del receptor: último `want` aplicado a un puppet. Solo se loguea
  * cuando CAMBIA (rate-limited), para confirmar si el puppet mantuvo el
  * grupo o volvió a "基本" durante las 4 acciones aéreas. */
-static char s_last_rx_anim[24] = {};
+static char s_last_rx_anim[48] = {};
 
 /* Freeze de animación del puppet (MarioActor.mAnimationFrozen): mientras
  * el emisor está en una de las 4 acciones aéreas, el puppet se congela
@@ -318,25 +323,6 @@ static inline void actor_set_anim_frozen(MarioActor* actor, bool frozen) {
     uint8_t* p = reinterpret_cast<uint8_t*>(actor) +
                  static_cast<uint32_t>(g_off_anim_frozen);
     *p = frozen ? 1 : 0;
-
-    /* Mario.mMovementStates.launchKind (bits 28-29 → byte 3 del struct,
-     * Mario+16+3): isNonFixHeadVec() devuelve true con launchKind != 0
-     * (Mario.cpp:748) y createAngleMtx() entonces NO llama a
-     * fixHeadFrontVecByGravity() (Mario.cpp:1861), así mHeadVec/mFrontVec
-     * replicados del emisor controlan la inclinación/giro real del puppet
-     * durante la acción aérea. Se usa el valor 2 (no 1) para evitar las
-     * ramas launchKind==1 (Mario.cpp:1763, MarioActor.cpp:769). Se activa
-     * solo mientras el puppet está congelado en el aire y se limpia al
-     * descongelar. */
-    if (g_off_mario >= 0) {
-        Mario* mario = static_cast<Mario*>(field_ptr(actor, g_off_mario));
-        if (mario != nullptr) {
-            uint8_t* lk = reinterpret_cast<uint8_t*>(mario) + 19u;
-            uint8_t b = *lk;
-            b = static_cast<uint8_t>((b & ~0x30u) | (frozen ? 0x20u : 0x00u));
-            *lk = b;
-        }
-    }
 }
 
 /* Mario.mJumpVec: Vec3f ESCALAR dentro de Mario → dirección mario+off
@@ -511,17 +497,20 @@ static inline void actor_set_jumping_bit(MarioActor* actor, bool on) {
 
 
 
-/* Copia hasta 23 bytes de src a dst (cero strcpy). */
+/* Copia hasta 47 bytes de src a dst (cero strcpy). Buffers de nombre
+ * de animación de 48 bytes (47 chars + \0): las cadenas del juego son
+ * UTF-8 y しゃがみジャンプ/スピンヒップドロップ開始/着地 miden 16-39
+ * bytes, así que 32 no bastaba (se truncaba el último carácter). */
 static inline void sf_strncpy24(char* dst, const char* src) {
     int i = 0;
-    for (; i < 23 && src[i] != '\0'; ++i) dst[i] = src[i];
+    for (; i < 47 && src[i] != '\0'; ++i) dst[i] = src[i];
     dst[i] = '\0';
 }
 
-/* ¿Iguales los dos nombres BCK (cero strcmp)? */
+/* ¿Iguales los dos nombres BCK (cero strcmp)? Compara hasta 48 bytes. */
 static inline bool sf_str_equal24(const char* a, const char* b) {
     int i = 0;
-    for (; i < 24; ++i) {
+    for (; i < 48; ++i) {
         if (a[i] != b[i]) return false;
         if (a[i] == '\0') return true;
     }
@@ -567,14 +556,32 @@ static inline bool is_aerial_action_anim(const char* name) {
         "ヒップドロップ開始", /* ground pound → HipDropStart */
         "ヒップドロップ",    /* → HipDrop */
         "ヒップドロップ着地", /* → HipDropLand */
+        "スピンヒップドロップ開始", /* spin ground pound */
+        "スピンヒップドロップ",
+        "スピンヒップドロップ着地",
         /* BCK de respaldo (cuando group_name viene vacío) */
         "WallJump", "JumpBack", "Jump2",
         "HipDropStart", "HipDrop", "HipDropLand",
+        /* Spin Ground Pound (Giro Estrella + Z): BCK ASCII reales del log. */
+        "HipDropHomingStart", "HipDropHoming", "HipDropHomingLand",
     };
     for (size_t i = 0; i < sizeof(kAerial) / sizeof(kAerial[0]); ++i) {
         if (sf_str_equal24(name, kAerial[i])) return true;
     }
     return false;
+}
+
+/* Raíz cuadrada segura para la re-ortonormalización de ejes.
+ * Freestanding (sin <cmath>): estimación por bits del exponente +
+ * 6 iteraciones de Newton (precisión sobrada para normalizar). */
+static inline float sf_sqrt(float v) {
+    if (v <= 0.0f) return 0.0f;
+    union { float f; int32_t i; } u;
+    u.f = v;
+    u.i = (u.i >> 1) + 0x1fc00000;
+    float g = u.f;
+    for (int i = 0; i < 6; ++i) g = 0.5f * (g + v / g);
+    return g;
 }
 
 /* ── Callback de tiempo (LumaTimeService::on_frame) ──────────── */
@@ -1028,7 +1035,14 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                             const bool remote_on_bas =
                                 pdata->group_name[0] == '\0' ||
                                 sf_str_equal24(pdata->group_name, "基本");
-                            if (remote_on_bas) {
+                            /* HipDropLand: el emisor sigue en la pose de
+                             * aterrizaje del ground pound; no sobrescribir
+                             * con "基本" hasta que vuelva a 基本/WalkSoft/
+                             * Run (cuando anim_name ya no es HipDropLand). */
+                            const bool in_hip_land =
+                                sf_str_equal24(pdata->anim_name, "HipDropLand") ||
+                                sf_str_equal24(pdata->anim_name, "HipDropHomingLand");
+                            if (remote_on_bas && !in_hip_land) {
                                 /* Descongelar antes de forzar "基本": con
                                  * mAnimationFrozen activo, changeAnimation
                                  * sería no-op y el puppet se quedaría en la
@@ -1057,6 +1071,23 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                      * MarioAnimator::update() pisando しゃがみジャンプ
                      * (backflip). Solo se sincronizan onGround y jumping. */
 
+                    /* want/bm_freeze hoisted: la condición de congelado en
+                     * el aire se decide UNA vez por frame y se reutiliza en
+                     * el fallback de pesos y en la réplica de mForcedBaseMtx
+                     * (misma condición que el freeze aéreo). */
+                    const char* want =
+                        pdata->group_name[0] != '\0'
+                            ? pdata->group_name
+                            : pdata->anim_name;
+                    const bool bm_in_air = !r_on_ground || pdata->jumping;
+                    const bool bm_ground_grp =
+                        sf_str_equal24(want, "基本") ||
+                        sf_str_equal24(want, "しゃがみ基本");
+                    const bool bm_freeze =
+                        bm_in_air && !bm_ground_grp &&
+                        !sf_str_equal24(pdata->anim_name, "SquatWait") &&
+                        g_off_anim_frozen >= 0;
+
                     /* Pesos de blend cada frame (si el offset resolvió). */
                     XanimePlayer* rx = actor_xanime(ractor);
                     float* rw = actor_weights(rx);
@@ -1065,17 +1096,13 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                         rw[1] = pdata->anim_weights[1];
                         rw[2] = pdata->anim_weights[2];
                         rw[3] = pdata->anim_weights[3];
-                        /* Peso de pista 0 en animaciones aéreas de UNA pista
-                         * (JumpBack/WallJump/HipDropStart/HipDrop): al saltar
-                         * desde SquatWait, rw[3] aún vale 1.0 y la condición
-                         * "todo ~0" nunca se cumplía, dejando rw[0]=0 (pista
-                         * invisible). Si rw[0] < 0.01, se fuerza rw[0]=1.0 y
-                         * se limpian las demás pistas. */
-                        if ((sf_str_equal24(pdata->anim_name, "JumpBack") ||
-                             sf_str_equal24(pdata->anim_name, "WallJump") ||
-                             sf_str_equal24(pdata->anim_name, "HipDropStart") ||
-                             sf_str_equal24(pdata->anim_name, "HipDrop")) &&
-                            rw[0] < 0.01f) {
+                        /* Peso de pista 0: si esta frame congela en el aire
+                         * (bm_freeze) y el paquete trae peso 0 en la pista 0
+                         * (viene de SquatWait, del Giro Estrella o de una
+                         * transición rápida), se fuerza rw[0]=1.0 y se
+                         * limpian las demás pistas. Generalizado a TODA
+                         * variante aérea (incl. Spin Ground Pound). */
+                        if (bm_freeze && rw[0] < 0.01f) {
                             rw[0] = 1.0f;
                             rw[1] = 0.0f;
                             rw[2] = 0.0f;
@@ -1242,11 +1269,41 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                      * pose del emisor nunca se reafirma. La caché solo se
                      * actualiza si remote_change_anim devuelve true (fallo
                      * transitorio → reintento en el frame siguiente). */
-                    const char* want =
-                        pdata->group_name[0] != '\0'
-                            ? pdata->group_name
-                            : pdata->anim_name;
                     if (want[0] != '\0') {
+                        /* Backflip desde SquatWait: el emisor ya está en
+                         * JumpBack (grupo しゃがみジャンプ) pero el puppet
+                         * sigue en しゃがみ基本 (el cambio de grupo se
+                         * perdió). Forzar la transición: descongelar →
+                         * changeAnimation(want) → pesos [1,0,0,0] →
+                         * recongelar + mBaseMtxForced. */
+                        if (sf_str_equal24(pdata->anim_name, "JumpBack") &&
+                            sf_str_equal24(want, "しゃがみジャンプ")) {
+                            const char* fg = actor_current_group_name(ractor);
+                            if (fg != nullptr &&
+                                sf_str_equal24(fg, "しゃがみ基本")) {
+                                actor_set_anim_frozen(ractor, false);
+                                s_remote_anim_frozen[slot] = false;
+                                if (remote_change_anim(ractor, want)) {
+                                    sf_strncpy24(s_remote_anim_name[slot], want);
+                                }
+                                XanimePlayer* fx = actor_xanime(ractor);
+                                float* fw = actor_weights(fx);
+                                if (fw != nullptr) {
+                                    fw[0] = 1.0f; fw[1] = 0.0f;
+                                    fw[2] = 0.0f; fw[3] = 0.0f;
+                                }
+                                actor_set_anim_frozen(ractor, true);
+                                s_remote_anim_frozen[slot] = true;
+                                s_remote_aerial_frames[slot] = 0;
+                                if (g_off_forced_base_mtx >= 0 &&
+                                    g_off_base_mtx_forced >= 0) {
+                                    *(uint8_t*)(
+                                        reinterpret_cast<uint8_t*>(ractor) +
+                                        static_cast<uint32_t>(
+                                            g_off_base_mtx_forced)) = 1;
+                                }
+                            }
+                        }
                         /* Replicación de la matriz base del emisor
                          * (rotación 3x3 de mBaseMtx) durante acciones
                          * aéreas congeladas: con mBaseMtxForced
@@ -1262,14 +1319,6 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                          * aterrizar (el juego ya lo pone a false al
                          * final de calcAndSetBaseMtx, línea 2395,
                          * pero se fuerza por seguridad). */
-                        const bool bm_in_air = !r_on_ground || pdata->jumping;
-                        const bool bm_ground_grp =
-                            sf_str_equal24(want, "基本") ||
-                            sf_str_equal24(want, "しゃがみ基本");
-                        const bool bm_freeze =
-                            bm_in_air && !bm_ground_grp &&
-                            !sf_str_equal24(pdata->anim_name, "SquatWait") &&
-                            g_off_anim_frozen >= 0;
                         if (g_off_forced_base_mtx >= 0 &&
                             g_off_base_mtx_forced >= 0) {
                             uint8_t* rmem =
@@ -1278,15 +1327,42 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                                 rmem +
                                 static_cast<uint32_t>(g_off_forced_base_mtx));
                             if (bm_freeze) {
-                                fb[0] = pdata->basemtx_rot[0];
-                                fb[1] = pdata->basemtx_rot[1];
-                                fb[2] = pdata->basemtx_rot[2];
-                                fb[4] = pdata->basemtx_rot[3];
-                                fb[5] = pdata->basemtx_rot[4];
-                                fb[6] = pdata->basemtx_rot[5];
-                                fb[8] = pdata->basemtx_rot[6];
-                                fb[9] = pdata->basemtx_rot[7];
-                                fb[10] = pdata->basemtx_rot[8];
+                                /* Suavizado 60 Hz: lerp alfa=0.45 hacia la
+                                 * rotación del emisor y re-ortonormalizar los
+                                 * 3 ejes antes de escribir mForcedBaseMtx
+                                 * (evita el salto de los paquetes ~20 Hz). */
+                                float* sr = s_smooth_rot[slot];
+                                const float sa = 0.45f;
+                                sr[0] += (pdata->basemtx_rot[0] - sr[0]) * sa;
+                                sr[1] += (pdata->basemtx_rot[1] - sr[1]) * sa;
+                                sr[2] += (pdata->basemtx_rot[2] - sr[2]) * sa;
+                                sr[3] += (pdata->basemtx_rot[3] - sr[3]) * sa;
+                                sr[4] += (pdata->basemtx_rot[4] - sr[4]) * sa;
+                                sr[5] += (pdata->basemtx_rot[5] - sr[5]) * sa;
+                                sr[6] += (pdata->basemtx_rot[6] - sr[6]) * sa;
+                                sr[7] += (pdata->basemtx_rot[7] - sr[7]) * sa;
+                                sr[8] += (pdata->basemtx_rot[8] - sr[8]) * sa;
+                                /* Gram-Schmidt: eje X normalizado; eje Y
+                                 * ortogonalizado a X; eje Z ortogonalizado a
+                                 * X e Y. */
+                                float ox = sr[0], oy = sr[1], oz = sr[2];
+                                float n = sf_sqrt(ox*ox + oy*oy + oz*oz);
+                                if (n > 1e-6f) { ox /= n; oy /= n; oz /= n; }
+                                float ax = sr[3], ay = sr[4], az = sr[5];
+                                float d = ox*ax + oy*ay + oz*az;
+                                ax -= d*ox; ay -= d*oy; az -= d*oz;
+                                n = sf_sqrt(ax*ax + ay*ay + az*az);
+                                if (n > 1e-6f) { ax /= n; ay /= n; az /= n; }
+                                float bx = sr[6], by = sr[7], bz = sr[8];
+                                d = ox*bx + oy*by + oz*bz;
+                                bx -= d*ox; by -= d*oy; bz -= d*oz;
+                                d = ax*bx + ay*by + az*bz;
+                                bx -= d*ax; by -= d*ay; bz -= d*az;
+                                n = sf_sqrt(bx*bx + by*by + bz*bz);
+                                if (n > 1e-6f) { bx /= n; by /= n; bz /= n; }
+                                fb[0] = ox; fb[1] = oy; fb[2] = oz;
+                                fb[4] = ax; fb[5] = ay; fb[6] = az;
+                                fb[8] = bx; fb[9] = by; fb[10] = bz;
                                 fb[3] = pdata->current_pos.x;
                                 fb[7] = pdata->current_pos.y;
                                 fb[11] = pdata->current_pos.z;
@@ -1295,6 +1371,18 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                             } else {
                                 *(uint8_t*)(rmem + static_cast<uint32_t>(
                                     g_off_base_mtx_forced)) = 0;
+                                /* Sembrar la rotación suavizada con la del
+                                 * emisor para que el próximo congelado
+                                 * arranque desde ahí (sin rampa). */
+                                s_smooth_rot[slot][0] = pdata->basemtx_rot[0];
+                                s_smooth_rot[slot][1] = pdata->basemtx_rot[1];
+                                s_smooth_rot[slot][2] = pdata->basemtx_rot[2];
+                                s_smooth_rot[slot][3] = pdata->basemtx_rot[3];
+                                s_smooth_rot[slot][4] = pdata->basemtx_rot[4];
+                                s_smooth_rot[slot][5] = pdata->basemtx_rot[5];
+                                s_smooth_rot[slot][6] = pdata->basemtx_rot[6];
+                                s_smooth_rot[slot][7] = pdata->basemtx_rot[7];
+                                s_smooth_rot[slot][8] = pdata->basemtx_rot[8];
                             }
                         }
                         const char* cur_grp = actor_current_group_name(ractor);
@@ -1405,6 +1493,19 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                                      actor_set_anim_frozen(ractor, true);
                                      s_remote_anim_frozen[slot] = true;
                                      s_remote_aerial_frames[slot] = 0;
+                                 }
+                                 /* runNextAnimation() puede sobrescribir
+                                  * los pesos con los defaults del grupo:
+                                  * re-imponer rw[0]=1.0 si esta frame
+                                  * congela en el aire (Spin Ground Pound
+                                  * viene del Giro Estrella). */
+                                 if (bm_freeze) {
+                                     XanimePlayer* fw = actor_xanime(ractor);
+                                     float* wv = actor_weights(fw);
+                                     if (wv != nullptr) {
+                                         wv[0] = 1.0f; wv[1] = 0.0f;
+                                         wv[2] = 0.0f; wv[3] = 0.0f;
+                                     }
                                  }
                              }
                             /* Mantener anim_state coherente para el logging. */

@@ -53,7 +53,13 @@ struct PacketJoinAck {
 struct PacketPlayerState {
     PacketType type       = PacketType::PLAYER_STATE;
     uint8_t    player_id;
-    uint8_t    reserved[3];
+    /* Bits de Mario::MovementStates del emisor (antes reserved[3], mismo
+     * tamaño en el wire): hipDrop/wallJump/squat. El receptor los escribe
+     * en el puppet para que su controlMain no cancele las animaciones de
+     * ground pound, wall jump y backflip (squat). */
+    uint8_t    hip_drop;
+    uint8_t    wall_jump;
+    uint8_t    squat;
 
     // Posición (Vec3<f32>)
     float      pos_x;
@@ -104,10 +110,25 @@ struct PacketPlayerState {
      * salto/giro/agacharse no exige hardcodear nombres. */
     char       group_name[24];
 
+    /* Rotación 3x3 (mMtx[0..2][0..2]) de MarioActor::mBaseMtx del
+     * emisor. Durante acciones aéreas congeladas el receptor la copia
+     * en mForcedBaseMtx del puppet y activa mBaseMtxForced, así
+     * calcAndSetBaseMtx (MarioActor.cpp:2110) usa esa rotación como
+     * base y extrae mHeadVec/mFrontVec de ella: la voltereta de 360°
+     * del Backflip, el giro del Ground Pound y la inclinación del
+     * Wall Jump se reproducen en el puppet. */
+    float      basemtx_rot[9];
+
     /* Velocidad de animación del local (FrameCtrl.mRate, vía
      * XanimePlayer.mFrameCtrl). Sin esto el puppet va en cámara lenta:
      * MarioWalk::changeSpeed nunca corre del lado remoto. */
     float      anim_rate;
+
+    /* Frame actual del FrameCtrl del emisor (mFrame = mRate + 4, f32).
+     * El receptor lo escribe en el puppet al aplicar una animación
+     * aérea para que la voltereta arranque en el frame exacto del
+     * emisor (HipDropStart dura ~15 frames). */
+    float      anim_frame;
 
     /* Mario.mTargetWalkSpeedIndex (u8): índice del que MarioAnimator::
      * update() deriva mWalkState. Se escribe sincronizado para que el
@@ -122,6 +143,14 @@ struct PacketPlayerState {
     float      head_x;
     float      head_y;
     float      head_z;
+
+    /* Mario.mJumpVec del local: velocidad de salto. El receptor lo
+     * escribe en el puppet para que isRising() (mJumpVec·gravedad < 0)
+     * sea verdadero y procJump (!isRising() → stopAnimation) no cancele
+     * la animación aérea replicada. */
+    float      jump_x;
+    float      jump_y;
+    float      jump_z;
 
     /* Bit jumping de Mario::MovementStates: se sincroniza para que el
      * receptor no cancele la animación de salto del puppet. */

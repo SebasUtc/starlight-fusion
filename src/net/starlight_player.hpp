@@ -43,10 +43,19 @@ struct PlayerData {
     /* ── Refinamiento visual (fase 2) ── */
     char       group_name[24];      /* nombre del grupo de animación real */
     float      anim_rate;           /* velocidad de animación (FrameCtrl.mRate) */
+    float      anim_frame;          /* frame actual (FrameCtrl.mFrame) */
     uint8_t    walk_speed_index;    /* Mario.mTargetWalkSpeedIndex */
     Vec3f      front_vec;           /* Mario.mFrontVec (orientación 3D) */
     Vec3f      head_vec;            /* Mario.mHeadVec */
+    Vec3f      jump_vec;            /* Mario.mJumpVec (isRising del puppet) */
+    float      basemtx_rot[9];      /* rotación 3x3 de MarioActor::mBaseMtx */
     uint8_t    jumping;             /* bit Mario::MovementStates.jumping */
+    /* Bits hipDrop/wallJump/squat del emisor: el receptor los escribe en
+     * el puppet para que su controlMain no cancele ground pound, wall
+     * jump ni backflip (squat). */
+    uint8_t    hip_drop;            /* bit Mario::MovementStates.hipDrop */
+    uint8_t    wall_jump;           /* bit Mario::MovementStates.wallJump */
+    uint8_t    squat;               /* bit Mario::MovementStates.squat */
     uint32_t   last_seen;
 };
 
@@ -57,11 +66,17 @@ struct LocalAnimData {
     char     group_name[24];      /* nombre del grupo (preferido para changeAnimation) */
     float    anim_weights[4];     /* pesos de blend del XanimePlayer */
     float    anim_rate;           /* FrameCtrl.mRate del emisor */
+    float    anim_frame;          /* FrameCtrl.mFrame del emisor */
     uint8_t  on_ground;           /* bit onGround de mMovementStates */
     uint8_t  walk_speed_index;    /* Mario.mTargetWalkSpeedIndex */
     uint8_t  jumping;             /* bit jumping de mMovementStates */
+    uint8_t  hip_drop;            /* bit hipDrop de mMovementStates */
+    uint8_t  wall_jump;           /* bit wallJump de mMovementStates */
+    uint8_t  squat;               /* bit squat de mMovementStates */
     Vec3f    front_vec;           /* Mario.mFrontVec */
     Vec3f    head_vec;            /* Mario.mHeadVec */
+    Vec3f    jump_vec;            /* Mario.mJumpVec */
+    float    basemtx_rot[9];      /* rotación 3x3 de MarioActor::mBaseMtx */
 };
 
 struct InterpolationConfig {

@@ -60,6 +60,12 @@ void starlight_net_frame(const LumaMod* mod,
  * Obtener el estado general de la red.
  */
 bool starlight_net_is_ready();
+
+/* Marcar el estado local como "sucedáneo": el próximo frame de red envía
+ * PLAYER_STATE de inmediato (sin esperar el tick de 40 ms). Usar cuando
+ * cambia el BCK del local para no perder el arranque de acciones aéreas
+ * cortas (HipDropStart ~15 frames). */
+void starlight_net_mark_anim_dirty();
 bool starlight_net_is_host();
 bool starlight_net_is_connected();
 

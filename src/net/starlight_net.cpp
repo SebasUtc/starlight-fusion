@@ -322,9 +322,11 @@ static void send_local_state(const LumaMod* mod,
     PacketPlayerState pkt;
     pkt.type = PacketType::PLAYER_STATE;
     pkt.player_id = static_cast<uint8_t>(s_local_player_id);
-    pkt.reserved[0] = 0;
-    pkt.reserved[1] = 0;
-    pkt.reserved[2] = 0;
+    /* hip_drop/wall_jump/squat (antes reserved[3]): se rellenan desde
+     * PlayerData más abajo; aquí solo el valor por defecto. */
+    pkt.hip_drop = 0;
+    pkt.wall_jump = 0;
+    pkt.squat = 0;
 
     Vec3f pos, rot, vel;
     player_get_local_pos(pos);
@@ -358,6 +360,7 @@ static void send_local_state(const LumaMod* mod,
         copy_bytes(reinterpret_cast<uint8_t*>(pkt.group_name),
                    reinterpret_cast<const uint8_t*>(local->group_name), 24);
         pkt.anim_rate = local->anim_rate;
+        pkt.anim_frame = local->anim_frame;
         pkt.walk_speed_index = local->walk_speed_index;
         pkt.front_x = local->front_vec.x;
         pkt.front_y = local->front_vec.y;
@@ -365,7 +368,17 @@ static void send_local_state(const LumaMod* mod,
         pkt.head_x = local->head_vec.x;
         pkt.head_y = local->head_vec.y;
         pkt.head_z = local->head_vec.z;
+        pkt.jump_x = local->jump_vec.x;
+        pkt.jump_y = local->jump_vec.y;
+        pkt.jump_z = local->jump_vec.z;
+        for (int i = 0; i < 9; ++i) {
+            pkt.basemtx_rot[i] = local->basemtx_rot[i];
+        }
         pkt.jumping = local->jumping;
+        /* Bits hipDrop/wallJump/squat: ground pound, wall jump y backflip. */
+        pkt.hip_drop = local->hip_drop;
+        pkt.wall_jump = local->wall_jump;
+        pkt.squat = local->squat;
     } else {
         pkt.action = 0;
         pkt.flags = 0;
@@ -377,6 +390,7 @@ static void send_local_state(const LumaMod* mod,
         pkt.on_ground = 1;
         pkt.group_name[0] = '\0';
         pkt.anim_rate = 1.0f;
+        pkt.anim_frame = 0.0f;
         pkt.walk_speed_index = 0;
         pkt.front_x = 0.0f;
         pkt.front_y = 0.0f;
@@ -384,7 +398,16 @@ static void send_local_state(const LumaMod* mod,
         pkt.head_x = 0.0f;
         pkt.head_y = 0.0f;
         pkt.head_z = 0.0f;
+        pkt.jump_x = 0.0f;
+        pkt.jump_y = 0.0f;
+        pkt.jump_z = 0.0f;
+        for (int i = 0; i < 9; ++i) {
+            pkt.basemtx_rot[i] = 0.0f;
+        }
         pkt.jumping = 0;
+        pkt.hip_drop = 0;
+        pkt.wall_jump = 0;
+        pkt.squat = 0;
     }
 
     uint8_t buffer[PACKET_MAX_SIZE];
@@ -533,6 +556,12 @@ void starlight_net_frame(const LumaMod* mod,
 // ── Estado público ──────────────────────────────────────────────
 
 bool starlight_net_is_ready() { return s_ready; }
+
+/* Forzar el envío inmediato del próximo PLAYER_STATE: se llama cuando el
+ * BCK del local cambia (p.ej. arranque de HipDropStart, que dura ~15
+ * frames) para no esperar al tick de 40 ms y no perder el inicio de la
+ * acción aérea. s_last_state_send = 0 → el próximo frame envía ya. */
+void starlight_net_mark_anim_dirty() { s_last_state_send = 0; }
 bool starlight_net_is_host() { return s_is_host; }
 bool starlight_net_is_connected() { return s_ready && s_joined; }
 

@@ -104,6 +104,7 @@ void player_init(const InterpolationConfig& config) {
         s_players[i].on_ground = 1;
         s_players[i].group_name[0] = '\0';
         s_players[i].anim_rate = 1.0f;
+        s_players[i].anim_frame = 0.0f;
         s_players[i].walk_speed_index = 0;
         s_players[i].front_vec.x = 0.0f;
         s_players[i].front_vec.y = 0.0f;
@@ -111,7 +112,16 @@ void player_init(const InterpolationConfig& config) {
         s_players[i].head_vec.x = 0.0f;
         s_players[i].head_vec.y = 0.0f;
         s_players[i].head_vec.z = 0.0f;
+        s_players[i].jump_vec.x = 0.0f;
+        s_players[i].jump_vec.y = 0.0f;
+        s_players[i].jump_vec.z = 0.0f;
+        for (int bi = 0; bi < 9; ++bi) {
+            s_players[i].basemtx_rot[bi] = 0.0f;
+        }
         s_players[i].jumping = 0;
+        s_players[i].hip_drop = 0;
+        s_players[i].wall_jump = 0;
+        s_players[i].squat = 0;
         s_players[i].world_synced = false;
     }
     s_player_count = 0;
@@ -179,6 +189,7 @@ void player_update_remote(const PacketPlayerState* pkt) {
      * puppet cada frame. */
     str_copy(remote->group_name, pkt->group_name, 24);
     remote->anim_rate = pkt->anim_rate;
+    remote->anim_frame = pkt->anim_frame;
     remote->walk_speed_index = pkt->walk_speed_index;
     remote->front_vec.x = pkt->front_x;
     remote->front_vec.y = pkt->front_y;
@@ -186,7 +197,18 @@ void player_update_remote(const PacketPlayerState* pkt) {
     remote->head_vec.x = pkt->head_x;
     remote->head_vec.y = pkt->head_y;
     remote->head_vec.z = pkt->head_z;
+    remote->jump_vec.x = pkt->jump_x;
+    remote->jump_vec.y = pkt->jump_y;
+    remote->jump_vec.z = pkt->jump_z;
+    for (int bi = 0; bi < 9; ++bi) {
+        remote->basemtx_rot[bi] = pkt->basemtx_rot[bi];
+    }
     remote->jumping = pkt->jumping;
+    /* Bits hipDrop/wallJump/squat: se propagan tal cual; el frame loop
+     * los escribe en el puppet cada frame. */
+    remote->hip_drop = pkt->hip_drop;
+    remote->wall_jump = pkt->wall_jump;
+    remote->squat = pkt->squat;
 
     /* Velocidad: actualizar target siempre; al primer paquete con
      * coordenadas, snap de current (igual que pos/rot) para que el
@@ -332,10 +354,18 @@ void player_set_local_anim_data(const LocalAnimData& data) {
     local->anim_weights[3] = data.anim_weights[3];
     local->on_ground = data.on_ground;
     local->anim_rate = data.anim_rate;
+    local->anim_frame = data.anim_frame;
     local->walk_speed_index = data.walk_speed_index;
     local->front_vec = data.front_vec;
     local->head_vec = data.head_vec;
+    local->jump_vec = data.jump_vec;
+    for (int bi = 0; bi < 9; ++bi) {
+        local->basemtx_rot[bi] = data.basemtx_rot[bi];
+    }
     local->jumping = data.jumping;
+    local->hip_drop = data.hip_drop;
+    local->wall_jump = data.wall_jump;
+    local->squat = data.squat;
 }
 
 void player_reset_world_sync() {

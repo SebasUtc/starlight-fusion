@@ -210,6 +210,11 @@ void player_update_remote(const PacketPlayerState* pkt) {
     remote->wall_jump = pkt->wall_jump;
     remote->squat = pkt->squat;
 
+    /* Evento trample: se copia tal cual; el frame loop compara seq y
+     * target contra player_get_local_id() para el squash local. */
+    remote->trample_seq = pkt->trample_seq;
+    remote->trample_target = pkt->trample_target;
+
     /* Velocidad: actualizar target siempre; al primer paquete con
      * coordenadas, snap de current (igual que pos/rot) para que el
      * actor remoto arranque con la velocidad correcta. */
@@ -363,6 +368,8 @@ void player_set_local_anim_data(const LocalAnimData& data) {
         local->basemtx_rot[bi] = data.basemtx_rot[bi];
     }
     local->jumping = data.jumping;
+    local->trample_seq = data.trample_seq;
+    local->trample_target = data.trample_target;
     local->hip_drop = data.hip_drop;
     local->wall_jump = data.wall_jump;
     local->squat = data.squat;

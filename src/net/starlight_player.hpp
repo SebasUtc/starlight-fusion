@@ -56,6 +56,8 @@ struct PlayerData {
     uint8_t    hip_drop;            /* bit Mario::MovementStates.hipDrop */
     uint8_t    wall_jump;           /* bit Mario::MovementStates.wallJump */
     uint8_t    squat;               /* bit Mario::MovementStates.squat */
+    uint32_t   trample_seq;         /* evento "me saltaron encima" (contador) */
+    uint8_t    trample_target;      /* slot del puppet que recibió el pisotón */
     uint32_t   last_seen;
 };
 
@@ -73,6 +75,8 @@ struct LocalAnimData {
     uint8_t  hip_drop;            /* bit hipDrop de mMovementStates */
     uint8_t  wall_jump;           /* bit wallJump de mMovementStates */
     uint8_t  squat;               /* bit squat de mMovementStates */
+    uint32_t trample_seq;         /* evento "me saltaron encima" (contador) */
+    uint8_t  trample_target;      /* slot del puppet que recibió el pisotón */
     Vec3f    front_vec;           /* Mario.mFrontVec */
     Vec3f    head_vec;            /* Mario.mHeadVec */
     Vec3f    jump_vec;            /* Mario.mJumpVec */

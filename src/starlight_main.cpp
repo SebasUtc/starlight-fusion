@@ -112,6 +112,65 @@ static int32_t g_off_forced_base_mtx = -1;
  * cada paquete mientras el puppet esté congelado en el aire. */
 static int32_t g_off_base_mtx_forced = -1;
 
+/* LiveActor.mSensorKeeper (HitSensorKeeper*): los sensores del puppet
+ * (body/attack) están activos en SensorHitChecker y, al superponerse con
+ * local_actor, se envían mensajes de colisión 60 veces por segundo →
+ * patadas/trabones y destello azul (HitMark). Se desactivan con
+ * HitSensorKeeper::invalidate() (todos los sensores, mValidByHost=false). */
+static int32_t g_off_sensor_keeper = -1;
+
+/* Cooldown (en frames) del rebote en la cabeza: evita dispararlo dos veces
+ * seguidas (~15 frames = 250 ms). */
+static int s_bounce_cooldown = 0;
+
+/* ── Interacciones Mario-sobre-Mario (fase 2) ─────────────────── */
+/* Bit jumpHeld de Mario::MovementStates: si el jugador mantiene A al
+ * rebotar, el salto es más alto (control de altura). */
+static int32_t g_off_jumpheld_bit = -1;
+/* LiveActor.mScale: squash/stretch elástico del rebote y del pisotón. */
+static int32_t g_off_scale = -1;
+/* Modelo activo del actor (mModels[mCurrModel]) y su Model.mBaseScale:
+ * la escala que realmente lee el render. Opcionales. */
+static int32_t g_off_models = -1;
+static int32_t g_off_curr_model = -1;
+static int32_t g_off_model_base_scale = -1;
+/* Model.mFlags (u32): bit ModelFlag_UseDefaultBase (0x2) hace que
+ * calcAnmMtx use cOneScale e ignore mBaseScale. Diagnóstico del squash. */
+static int32_t g_off_model_flags = -1;
+/* Model.mAnmMtx (Mtx*): matriz por hueso que produce Skeleton::evaluate.
+ * La malla se deforma por aquí (viewCalc3 la captura en mExtraPoses), no
+ * por mBaseScaleMtx. ay= lee la escala Y del hueso raíz (mAnmMtx[0][1][1]). */
+static int32_t g_off_anm_mtx = -1;
+/* Model.mDrawPose (ModelPose*): la pose que directDraw dibuja (captura de
+ * mAnmMtx vía viewCalc3). pre_dpy lee la col-Y de mDrawPose->mJoints[0]
+ * para saber si el pose de dibujo recibió el squash. */
+static int32_t g_off_draw_pose = -1;
+/* ModelPose.mJoints (Mtx*): matriz por hueso de la pose de dibujo. */
+static int32_t g_off_mjoints = -1;
+/* Bit Mario::MovementStates.scaleBody: con él, updateBaseScaleMtx pasa
+ * mScale a mBaseScaleMtx (igual que el crush nativo). Sin este bit el
+ * squash de mScale no llega al render del local. */
+static int32_t g_off_scalebody_bit = -1;
+/* MarioActor.mBaseScaleMtx (Mtx34f): la matriz de escala que produce
+ * updateBaseScaleMtx; respaldo escrito directo (persiste aunque
+ * updateRealMtx no corra en el aire). No toca mBaseMtx. */
+static int32_t g_off_base_scale_mtx = -1;
+/* Timers de deformación: stretch del que rebota (local) y squash del
+ * pisado (local y por slot el puppet). Al llegar a 0 se fuerza (1,1,1). */
+static int s_local_stretch = 0;
+static int s_local_squash = 0;
+static int s_remote_squash[8] = {0};
+/* Evento de pisotón: contador incremental + slot objetivo, lo envía el
+ * emisor en cada paquete y el receptor lo compara para reaccionar. */
+static uint32_t s_trample_seq = 0;
+static int s_trample_slot = 0;
+static uint32_t s_last_trample_seq[8] = {0};
+/* Homing del Spin Ground Pound: altura del frame anterior (detección
+ * barrida anti-tunneling). */
+static float s_homing_prev_h[8] = {0.0f};
+/* Bit spinHipDrop de Mario::MovementStates (ground pound girado). */
+static int32_t g_off_spinhitdrop_bit = -1;
+
 /* mCurrentBckName vive 16 bytes antes de mCurrentAnimation en XanimePlayer
  * (layout verificado: mFrameCtrlIndex/mNextFrameCtrlIndex terminan en 106,
  * padding a 112 → mCurrentBckName=112, mDefaultAnimation=120,
@@ -130,6 +189,9 @@ static constexpr int32_t OFF_SIMPLE_GROUP_FROM_CURANIM = 32;
 
 static const LumaFunction* s_get_player_actor_fn = nullptr;
 static const LumaFunction* s_change_anim_fn = nullptr;
+/* HitSensorKeeper::invalidate() — desactiva todos los sensores del puppet.
+ * Opcional: si no resuelve, los sensores quedan activos (sin crash). */
+static const LumaFunction* s_invalidate_sensors_fn = nullptr;
 
 /* ── Estado del jugador local ────────────────────────────────── */
 
@@ -271,6 +333,21 @@ static inline void* field_ptr(const void* base, int32_t off) {
         reinterpret_cast<const uint8_t*>(base) + static_cast<uint32_t>(off));
 }
 
+/* Desactiva TODOS los HitSensor del actor (mValidByHost=false vía
+ * HitSensorKeeper::invalidate). Sin sensores válidos el puppet no emite ni
+ * recibe mensajes de colisión → desaparecen las patadas y el destello azul
+ * (HitMark) al tocarse con el jugador local. Se llama cada frame por
+ * puppet: barato y a prueba de que el juego revalide los sensores. */
+static inline void actor_invalidate_sensors(MarioActor* actor) {
+    if (actor == nullptr || s_invalidate_sensors_fn == nullptr ||
+        g_off_sensor_keeper < 0) return;
+    void* keeper = field_ptr(actor, g_off_sensor_keeper);
+    if (keeper == nullptr) return;
+    void* args[1];
+    args[0] = keeper;
+    s_invalidate_sensors_fn->invoke(args, nullptr);
+}
+
 /* Validación estricta de la cadena de animación antes de invocar
  * MarioActor::changeAnimation: actor, mMario, mMarioAnim, mXanimePlayer y
  * mCurrentAnimation deben ser no-null (MarioAnimator::change derefrencia
@@ -399,6 +476,46 @@ static inline bool actor_on_ground_bit(MarioActor* actor, bool* ok) {
     return LUMA_BITS_GET(states, g_off_onground_bit, 1) != 0u;
 }
 
+/* Bit jumpHeld de Mario::MovementStates: true si el jugador mantiene el
+ * botón de salto desde el despegue (control de altura del rebote). */
+static inline bool actor_jump_held(MarioActor* actor) {
+    if (actor == nullptr || g_off_mario < 0 || g_off_movestates < 0 ||
+        g_off_jumpheld_bit < 0) return false;
+    Mario* mario = static_cast<Mario*>(field_ptr(actor, g_off_mario));
+    if (mario == nullptr) return false;
+    const uint8_t* states = reinterpret_cast<const uint8_t*>(mario) +
+        static_cast<uint32_t>(g_off_movestates);
+    return LUMA_BITS_GET(states, g_off_jumpheld_bit, 1) != 0u;
+}
+
+/* LiveActor.mScale: escala del actor para squash/stretch elástico. */
+static inline Vec3f* actor_get_scale(MarioActor* actor) {
+    if (actor == nullptr || g_off_scale < 0) return nullptr;
+    return reinterpret_cast<Vec3f*>(
+        reinterpret_cast<uint8_t*>(actor) + static_cast<uint32_t>(g_off_scale));
+}
+
+/* Puntero al Model.mBaseScale del modelo activo del actor
+ * (mModels[mCurrModel]) — la escala que realmente lee el render.
+ * nullptr si algún offset no resolvió. */
+static inline Vec3f* actor_model_base_scale(MarioActor* actor) {
+    if (actor == nullptr || g_off_models < 0 || g_off_curr_model < 0 ||
+        g_off_model_base_scale < 0) return nullptr;
+    void** models = *reinterpret_cast<void***>(
+        reinterpret_cast<uint8_t*>(actor) +
+        static_cast<uint32_t>(g_off_models));
+    if (models == nullptr) return nullptr;
+    const uint8_t curr = *reinterpret_cast<const uint8_t*>(
+        reinterpret_cast<const uint8_t*>(actor) +
+        static_cast<uint32_t>(g_off_curr_model));
+    void* model = models[curr];
+    if (model == nullptr) return nullptr;
+    return reinterpret_cast<Vec3f*>(
+        reinterpret_cast<uint8_t*>(model) +
+        static_cast<uint32_t>(g_off_model_base_scale));
+}
+
+
 /* Escribe el bit onGround de Mario.mMovementStates del actor remoto sin
  * tocar los demás bits (MarioAnimator::update() lee este bit y cancela
  * "ジャンプ"/"落下" si vale true estando el puppet en el aire). */
@@ -410,6 +527,18 @@ static inline void actor_set_on_ground_bit(MarioActor* actor, bool on) {
     uint8_t* states = reinterpret_cast<uint8_t*>(mario) +
         static_cast<uint32_t>(g_off_movestates);
     LUMA_BITS_SET(states, g_off_onground_bit, 1, on ? 1u : 0u);
+}
+
+/* Bit scaleBody de Mario::MovementStates: activa la ruta mScale→
+ * mBaseScaleMtx del render (idéntico al crush nativo). */
+static inline void actor_set_scalebody_bit(MarioActor* actor, bool on) {
+    if (actor == nullptr || g_off_mario < 0 || g_off_movestates < 0 ||
+        g_off_scalebody_bit < 0) return;
+    Mario* mario = static_cast<Mario*>(field_ptr(actor, g_off_mario));
+    if (mario == nullptr) return;
+    uint8_t* states = reinterpret_cast<uint8_t*>(mario) +
+        static_cast<uint32_t>(g_off_movestates);
+    LUMA_BITS_SET(states, g_off_scalebody_bit, 1, on ? 1u : 0u);
 }
 
 /* ── Helpers del refinamiento visual (fase 2) ────────────────── */
@@ -733,6 +862,9 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
              * resolvió, el receptor igual sincroniza onGround). */
             bool jok = false;
             data.jumping = actor_jumping_bit(local_actor, &jok) ? 1 : 0;
+            /* Evento "me saltaron encima": contador incremental + slot. */
+            data.trample_seq = s_trample_seq;
+            data.trample_target = (uint8_t)s_trample_slot;
 
             /* hipDrop/wallJump/squat: NO se sincronizan al puppet. El
              * puppet con INPUT_NONE ejecuta procHipDrop()/chequeos de pared
@@ -1402,6 +1534,38 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                          * group_name viene en Shift-JIS japonés. Si el puppet
                          * volvió a "基本" (o cualquier grupo ≠ want) mientras
                          * el emisor sigue en la acción aérea, se re-aplica. */
+                        /* Evento de pisotón recibido: si el objetivo es este
+                         * slot, squash elástico en el local (reacción "me
+                         * saltaron encima"). Corre cada frame (fuera de
+                         * need_apply) para que arranque al instante del
+                         * rebote, no al aterrizar el atacante. */
+                        if (pdata->trample_seq !=
+                                s_last_trample_seq[slot] &&
+                            pdata->trample_target ==
+                               starlight::net::player_get_local_id()) {
+                            s_last_trample_seq[slot] = pdata->trample_seq;
+                            s_local_squash = 22;
+                            if (s_core != nullptr && s_core->log != nullptr) {
+                                bool rx_ok = false;
+                                const bool rx_og =
+                                    actor_on_ground_bit(local_actor, &rx_ok);
+                                char msg[96]; int p = 0;
+                                const char* pre = "[starlight] TRAMPLE_RX tgt=";
+                                while (*pre != '\0' && p < 95) { msg[p++] = *pre++; }
+                                msg[p++] = (char)('0' + pdata->trample_target);
+                                const char* mid = " ms=";
+                                while (*mid != '\0' && p < 95) { msg[p++] = *mid++; }
+                                p = append_i32(msg, 96, p, (int)now_ms);
+                                const char* mid2 = " og=";
+                                while (*mid2 != '\0' && p < 95) { msg[p++] = *mid2++; }
+                                p = append_i32(msg, 96, p, rx_og ? 1 : 0);
+                                const char* mid3 = " rog=";
+                                while (*mid3 != '\0' && p < 95) { msg[p++] = *mid3++; }
+                                p = append_i32(msg, 96, p, r_on_ground ? 1 : 0);
+                                msg[p] = '\0';
+                                s_core->log(s_mod, msg);
+                            }
+                        }
                         const bool aerial =
                             is_aerial_action_anim(pdata->anim_name);
                         /* Mientras el puppet esté CONGELADO en una acción
@@ -1477,7 +1641,7 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                               * descongelar -> remote_change_anim ->
                               * recongelar. Al aterrizar (want basico):
                               * descongelar. */
-                             const bool in_air = !r_on_ground || pdata->jumping;
+                              const bool in_air = !r_on_ground || pdata->jumping;
                              const bool want_ground_grp =
                                  sf_str_equal24(want, "基本") ||
                                  sf_str_equal24(want, "しゃみ基本");
@@ -1535,6 +1699,465 @@ static void starlight_frame_callback(void* user, const LumaTimeNow* now) {
                     s_remote_anim_state[slot] = -1;
                     s_remote_anim_frozen[slot] = false;
                     s_remote_aerial_frames[slot] = 0;
+                }
+            }
+        }
+    }
+
+    /* ── Paso 5: interacciones físicas local↔puppets ───────────
+     * 1) Sensores del puppet desactivados cada frame: sin HitSensor
+     *    válidos no hay mensajes de colisión → sin patadas/trabones
+     *    ni destello azul (HitMark) al tocarse.
+     * 2) Colisión cilíndrica sólida (geométrica, sin HitSensor): lado a
+     *    lado (|dh| < 95) y d < R=78 → reposicionar en d == R y proyectar
+     *    fuera la velocidad hacia el puppet (se desliza sin atravesar).
+     * 3) Rebote en la cabeza: en el aire, cayendo (v·g > 2), a < 55 u
+     *    horizontales y con los pies 85-155 u sobre la cabeza del
+     *    puppet → impulso de 20 u (26 con A) en -gravedad + animación de
+     *    salto, con cooldown de 15 frames y evento trample_seq. */
+    if (s_bounce_cooldown > 0) s_bounce_cooldown--;
+    if (local_actor != nullptr && g_off_pos >= 0) {
+        Vec3f* lpos = actor_get_pos(local_actor);
+        Vec3f* lvel = actor_get_vel(local_actor);
+        Vec3f* grav = actor_get_grav(local_actor);
+        bool lok = false;
+        bool l_on = actor_on_ground_bit(local_actor, &lok);
+        if (!lok && lvel != nullptr) l_on = lvel->y > -1.0f;
+
+        if (lpos != nullptr && grav != nullptr) {
+            float gx = grav->x, gy = grav->y, gz = grav->z;
+            float g2 = gx * gx + gy * gy + gz * gz;
+            if (g2 > 1e-6f) {
+                float inv_g = 1.0f / sf_sqrt(g2);
+                float ngx = gx * inv_g, ngy = gy * inv_g, ngz = gz * inv_g;
+
+                /* Base perpendicular a la gravedad para el empuje por
+                 * slot: A = (1,0,0) sin componente de gravedad, B = g×A. */
+                float ax = 1.0f, ay = 0.0f, az = 0.0f;
+                float t0 = ax * ngx + ay * ngy + az * ngz;
+                ax -= ngx * t0; ay -= ngy * t0; az -= ngz * t0;
+                float na = sf_sqrt(ax * ax + ay * ay + az * az);
+                if (na > 1e-6f) { ax /= na; ay /= na; az /= na; }
+
+                /* Deformaciones elásticas del local: stretch (rebote, eje
+                 * vertical) y squash (pisotón). Al terminar el timer se
+                 * fuerza (1,1,1) para nunca quedar deformado. */
+                if (s_local_stretch > 0) {
+                    Vec3f* sc = actor_get_scale(local_actor);
+                    if (sc != nullptr) {
+                        float k = s_local_stretch / 11.0f;
+                        sc->x = 1.0f - 0.12f * k; sc->y = 1.0f + 0.18f * k;
+                        sc->z = 1.0f - 0.12f * k;
+                        s_local_stretch--;
+                        if (s_local_stretch == 0) {
+                            sc->x = 1.0f; sc->y = 1.0f; sc->z = 1.0f;
+                        }
+                    } else s_local_stretch = 0;
+                }
+                if (s_local_squash > 0) {
+                    Vec3f* sc = actor_get_scale(local_actor);
+                    if (sc != nullptr) {
+                        /* scaleBody=true: igual que el crush nativo, pasa
+                         * mScale a mBaseScaleMtx para que el render lo vea. */
+                        actor_set_scalebody_bit(local_actor, true);
+                        /* Curva elástica natural: pico 0.55 vert / 1.28
+                         * horiz en t=22, retorno forzado a (1,1,1). */
+                        const float k = s_local_squash / 22.0f;
+                        sc->x = 1.0f + 0.28f * k; sc->y = 1.0f - 0.45f * k;
+                        sc->z = 1.0f + 0.28f * k;
+                        /* Respaldo: mBaseScale del modelo activo por si la
+                         * ruta mScale→calcAndSetBaseMtx no llega al local. */
+                        Vec3f* ms = actor_model_base_scale(local_actor);
+                        if (ms != nullptr) {
+                            ms->x = sc->x; ms->y = sc->y; ms->z = sc->z;
+                        }
+                        s_local_squash--;
+                        if (s_local_squash == 0) {
+                            sc->x = 1.0f; sc->y = 1.0f; sc->z = 1.0f;
+                            if (ms != nullptr) {
+                                ms->x = 1.0f; ms->y = 1.0f; ms->z = 1.0f;
+                            }
+                            actor_set_scalebody_bit(local_actor, false);
+                        }
+                    } else {
+                        s_local_squash = 0;
+                    }
+                }
+
+                for (int slot = 1; slot < starlight::net::MAX_PLAYERS; ++slot) {
+                    MarioActor* ractor =
+                        reinterpret_cast<MarioActor*>(s_remote_actors[slot]);
+                    if (ractor == nullptr) continue;
+
+                    /* 1) Sensores off (cada frame, a prueba de revalidate). */
+                    actor_invalidate_sensors(ractor);
+
+                    Vec3f* rpos = actor_get_pos(ractor);
+                    if (rpos == nullptr) continue;
+
+                    /* Squash elástico del puppet pisado (visto por el que
+                     * saltó y por otros clientes); vuelve a (1,1,1). */
+                    if (s_remote_squash[slot] > 0) {
+                        Vec3f* sc = actor_get_scale(ractor);
+                        if (sc != nullptr) {
+                            actor_set_scalebody_bit(ractor, true);
+                            float k = s_remote_squash[slot] / 18.0f;
+                            sc->x = 1.0f + 0.28f * k;
+                            sc->y = 1.0f - 0.45f * k;
+                            sc->z = 1.0f + 0.28f * k;
+                            s_remote_squash[slot]--;
+                            if (s_remote_squash[slot] == 0) {
+                                sc->x = 1.0f; sc->y = 1.0f; sc->z = 1.0f;
+                                actor_set_scalebody_bit(ractor, false);
+                            }
+                        } else s_remote_squash[slot] = 0;
+                    }
+
+                    float dx = lpos->x - rpos->x;
+                    float dy = lpos->y - rpos->y;
+                    float dz = lpos->z - rpos->z;
+                    /* Proyección sobre la gravedad: altura (+ sobre el
+                     * puppet) y distancia horizontal perpendicular. */
+                    float t = dx * ngx + dy * ngy + dz * ngz;
+                    float height = -t;
+                    float hdx = dx - ngx * t, hdy = dy - ngy * t,
+                          hdz = dz - ngz * t;
+                    float hd2 = hdx * hdx + hdy * hdy + hdz * hdz;
+
+                    /* 2) Colisión cilíndrica sólida (geométrica, sin
+                     * HitSensor): solo lado a lado (|dh| < 95 respecto a
+                     * la gravedad, para no empujar a quien cae sobre la
+                     * cabeza). Radio combinado R=66: si d < R se empuja el
+                     * local SOLO en horizontal (n ⟂ gravedad, conserva su
+                     * altura) hasta d == R y se proyecta fuera únicamente
+                     * la componente de velocidad que apunta al puppet → se
+                     * desliza alrededor sin atravesar ni vibrar. Con el
+                     * bit jumping activo se omite por completo (no cancela
+                     * el despegue). Desempate determinista por slot si
+                     * d < 1. */
+                    /* No interferir con el salto: con el bit jumping
+                     * activo la colisión cilíndrica se omite por completo
+                     * (ni snapcea posición ni toca velocidad). */
+                    bool jump_ok = false;
+                    const bool col_jumping =
+                        actor_jumping_bit(local_actor, &jump_ok) && jump_ok;
+                    if (height < 95.0f && height > -95.0f &&
+                        s_bounce_cooldown == 0 && height < 40.0f &&
+                        !col_jumping) {
+                        const float R = 66.0f;
+                        float d = sf_sqrt(hd2);
+                        if (d < R) {
+                            float nx2, ny2, nz2;
+                            if (d > 1.0f) {
+                                nx2 = hdx / d; ny2 = hdy / d; nz2 = hdz / d;
+                            } else if (slot == 1) {
+                                nx2 = ax; ny2 = ay; nz2 = az;
+                            } else if (slot == 2) {
+                                nx2 = ngy * az - ngz * ay;
+                                ny2 = ngz * ax - ngx * az;
+                                nz2 = ngx * ay - ngy * ax;
+                            } else {
+                                nx2 = -ax; ny2 = -ay; nz2 = -az;
+                            }
+                            /* Empuje SOLO horizontal (n ⟂ gravedad): lleva
+                             * el local a d == R conservando su propia altura
+                             * (proyección sobre gravedad). El reposicionado
+                             * anterior (rpos + n*R) clavaba lpos->y a la del
+                             * puppet y cancelaba el salto al estar pegado. */
+                            const float push = R - d;
+                            lpos->x += nx2 * push;
+                            lpos->y += ny2 * push;
+                            lpos->z += nz2 * push;
+                            /* Proyectar fuera la velocidad hacia el puppet. */
+                            if (lvel != nullptr) {
+                                float vn = lvel->x * nx2 + lvel->y * ny2 +
+                                           lvel->z * nz2;
+                                if (vn < 0.0f) {
+                                    lvel->x -= nx2 * vn;
+                                    lvel->y -= ny2 * vn;
+                                    lvel->z -= nz2 * vn;
+                                }
+                            }
+                        }
+                    }
+
+                    /* 3a) Spin Ground Pound teledirigido (HipDropHoming):
+                     * procHipDrop() se mueve con mJumpVec (moveVec →
+                     * addVelocity), así que la corrección horizontal va
+                     * sobre mJumpVec. Detección: nombre BCK ASCII o grupo
+                     * UTF-8 o bits hipDrop+spinHipDrop. Detección barrida
+                     * anti-tunneling (prev_h → cur_h, banda 40-170, radio
+                     * 95). Al impacto: limpiar hipDrop/spinHipDrop para
+                     * que procHipDrop no cancele el rebote, impulso en
+                     * -gravedad (28 si mantiene A) y evento trample.
+                     * No reactiva sensores (sin chispas azules). */
+                    {
+                        /* Nombres reales vía los mismos helpers que usa
+                         * el emisor (el offset crudo devolvía basura). */
+                        const char* lbck = actor_current_bck_name(local_actor);
+                        const char* lgrp = actor_current_group_name(local_actor);
+                        const uint8_t* lst = nullptr;
+                        if (g_off_mario >= 0 && g_off_movestates >= 0) {
+                            Mario* lm =
+                                static_cast<Mario*>(field_ptr(local_actor,
+                                                              g_off_mario));
+                            if (lm != nullptr) {
+                                lst = reinterpret_cast<const uint8_t*>(lm) +
+                                      g_off_movestates;
+                            }
+                        }
+                        const bool hip_bit = lst != nullptr &&
+                            g_off_hipdrop_bit >= 0 &&
+                            LUMA_BITS_GET(lst, g_off_hipdrop_bit, 1) != 0u;
+                        const bool spin_bit = lst != nullptr &&
+                            g_off_spinhitdrop_bit >= 0 &&
+                            LUMA_BITS_GET(lst, g_off_spinhitdrop_bit, 1) != 0u;
+                        const bool homing =
+                            (lbck != nullptr &&
+                             (sf_str_equal24(lbck, "HipDropHoming") ||
+                              sf_str_equal24(lbck, "HipDropHomingStart"))) ||
+                            (lgrp != nullptr &&
+                             (sf_str_equal24(lgrp, "スピンヒップドロップ開始") ||
+                              sf_str_equal24(lgrp, "スピンヒップドロップ"))) ||
+                            (hip_bit && spin_bit);
+                        /* Timing fiel a SMG1: durante HipDropHomingStart
+                         * (スピンヒップドロップ開始) NO se desvía (la
+                         * voltereta de inicio ocurre en el sitio); la
+                         * teledirección solo en HipDropHoming y cayendo
+                         * (velocidad proyectada sobre gravedad > 0). */
+                        const bool hip_start =
+                            (lbck != nullptr &&
+                             sf_str_equal24(lbck, "HipDropHomingStart")) ||
+                            (lgrp != nullptr &&
+                             sf_str_equal24(lgrp, "スピンヒップドロップ開始"));
+                        const float fallv = lvel != nullptr
+                            ? lvel->x * ngx + lvel->y * ngy + lvel->z * ngz
+                            : 0.0f;
+                        const bool steer = homing && !hip_start && fallv > 0.0f;
+                        if (homing && !l_on && height > 40.0f &&
+                            height < 750.0f && hd2 < 380.0f * 380.0f) {
+                            /* Cabeza del puppet = rpos + (-g)*120. */
+                            float tx = rpos->x - ngx * 120.0f - lpos->x;
+                            float ty = rpos->y - ngy * 120.0f - lpos->y;
+                            float tz = rpos->z - ngz * 120.0f - lpos->z;
+                            float tt = tx * ngx + ty * ngy + tz * ngz;
+                            float hx = tx - ngx * tt, hy = ty - ngy * tt,
+                                  hz = tz - ngz * tt;
+                            float hn = sf_sqrt(hx * hx + hy * hy + hz * hz);
+                            if (steer && hn > 1.0f) {
+                                hx /= hn; hy /= hn; hz /= hn;
+                                /* Corrección progresiva acotada (~16 u/
+                                 * frame) sobre mJumpVec, el vector real
+                                 * que usa procHipDrop para moverse. */
+                                Vec3f* jv = actor_jump_vec(local_actor);
+                                if (jv != nullptr) {
+                                    float jt = jv->x * ngx + jv->y * ngy +
+                                               jv->z * ngz;
+                                    float jhx = jv->x - ngx * jt;
+                                    float jhy = jv->y - ngy * jt;
+                                    float jhz = jv->z - ngz * jt;
+                                    jv->x += (hx * 16.0f - jhx) * 0.3f;
+                                    jv->y += (hy * 16.0f - jhy) * 0.3f;
+                                    jv->z += (hz * 16.0f - jhz) * 0.3f;
+                                }
+                                /* Desvío posicional garantizado: hasta
+                                 * 14 u/frame hacia la cabeza en el plano
+                                 * perpendicular a la gravedad, por si
+                                 * procHipDrop ignora mJumpVec. Sin
+                                 * reactivar HitSensor. */
+                                {
+                                    float step = hn > 14.0f ? 14.0f : hn;
+                                    lpos->x += hx * step;
+                                    lpos->y += hy * step;
+                                    lpos->z += hz * step;
+                                }
+                            }
+                            /* Impacto: banda 40-170 o cruce del plano de
+                             * la cabeza (detección barrida). */
+                            const bool swept =
+                                s_homing_prev_h[slot] > 170.0f &&
+                                height < 40.0f;
+                            if (s_bounce_cooldown == 0 &&
+                                ((hd2 < 95.0f * 95.0f && height > 40.0f &&
+                                  height < 170.0f) || swept)) {
+                                /* Limpiar el estado de Ground Pound para
+                                 * que procHipDrop no cancele el rebote. */
+                                if (lst != nullptr) {
+                                    uint8_t* st = const_cast<uint8_t*>(lst);
+                                    if (g_off_hipdrop_bit >= 0) {
+                                        LUMA_BITS_SET(st, g_off_hipdrop_bit,
+                                                      1, 0u);
+                                    }
+                                    if (g_off_spinhitdrop_bit >= 0) {
+                                        LUMA_BITS_SET(st, g_off_spinhitdrop_bit,
+                                                      1, 0u);
+                                    }
+                                }
+                                const float imp =
+                                    actor_jump_held(local_actor) ? 28.0f : 24.0f;
+                                float bx = -ngx * imp, by = -ngy * imp,
+                                      bz = -ngz * imp;
+                                /* Empuje lateral suave (estilo SMG1):
+                                 * 1) conserva la dirección horizontal de
+                                 * entrada (velocidad, mag > 1.5, nunca se
+                                 * invierte); 2) si entra totalmente
+                                 * vertical, usa el mFrontVec horizontal
+                                 * proyectado al plano perpendicular a la
+                                 * gravedad → arco limpio hacia adelante. */
+                                {
+                                    float svx = lvel != nullptr ? lvel->x : 0.0f;
+                                    float svy = lvel != nullptr ? lvel->y : 0.0f;
+                                    float svz = lvel != nullptr ? lvel->z : 0.0f;
+                                    float st = svx * ngx + svy * ngy +
+                                               svz * ngz;
+                                    float shx = svx - ngx * st;
+                                    float shy = svy - ngy * st;
+                                    float shz = svz - ngz * st;
+                                    float shn = sf_sqrt(shx * shx + shy * shy +
+                                                        shz * shz);
+                                    float dx2, dy2, dz2;
+                                    if (shn > 1.5f) {
+                                        dx2 = shx / shn; dy2 = shy / shn;
+                                        dz2 = shz / shn;
+                                    } else {
+                                        dx2 = dy2 = dz2 = 0.0f;
+                                        Vec3f* fv = actor_front_vec(local_actor);
+                                        if (fv != nullptr) {
+                                            float ft = fv->x * ngx + fv->y * ngy +
+                                                       fv->z * ngz;
+                                            float fx = fv->x - ngx * ft;
+                                            float fy = fv->y - ngy * ft;
+                                            float fz = fv->z - ngz * ft;
+                                            float fn = sf_sqrt(fx * fx + fy * fy +
+                                                               fz * fz);
+                                            if (fn > 0.1f) {
+                                                dx2 = fx / fn; dy2 = fy / fn;
+                                                dz2 = fz / fn;
+                                            }
+                                        }
+                                    }
+                                    bx += dx2 * 8.0f;
+                                    by += dy2 * 8.0f;
+                                    bz += dz2 * 8.0f;
+                                }
+                                Vec3f* jv = actor_jump_vec(local_actor);
+                                if (jv != nullptr) {
+                                    float jt = jv->x * ngx + jv->y * ngy +
+                                               jv->z * ngz;
+                                    jv->x = jv->x - ngx * jt + bx;
+                                    jv->y = jv->y - ngy * jt + by;
+                                    jv->z = jv->z - ngz * jt + bz;
+                                }
+                                if (lvel != nullptr) {
+                                    lvel->x = bx; lvel->y = by; lvel->z = bz;
+                                }
+                                actor_set_on_ground_bit(local_actor, false);
+                                actor_set_jumping_bit(local_actor, true);
+                                remote_change_anim(local_actor, "ジャンプ");
+                                s_local_stretch = 11;
+                                s_remote_squash[slot] = 18;
+                                s_trample_seq++;
+                                /* trample_target = player_id de red del
+                                 * dueño del puppet (el slot no coincide
+                                 * con el ID: find_free_slot). */
+                                {
+                                    starlight::net::PlayerData* tp =
+                                        starlight::net::player_get(
+                                            (uint8_t)slot);
+                                    s_trample_slot = tp != nullptr
+                                        ? tp->id : (uint8_t)slot;
+                                    /* El cliente ve al host con id
+                                     * s_host_remote_id (2), pero el host en
+                                     * el cable usa id 0. Mapear al wire-id
+                                     * para que la puerta RX del host (que
+                                     * compara contra player_get_local_id()
+                                     * == 0) coincida. En el host esto es
+                                     * no-op (s_host_remote_id==0). */
+                                    if (tp != nullptr &&
+                                        tp->id == starlight::net::
+                                            starlight_net_host_remote_id()) {
+                                        s_trample_slot = 0;
+                                    }
+                                }
+                                starlight::net::starlight_net_mark_anim_dirty();
+                                s_bounce_cooldown = 15;
+                            }
+                            s_homing_prev_h[slot] = height;
+                        } else {
+                            s_homing_prev_h[slot] = height;
+                        }
+                    }
+
+                    /* 3) Rebote en la cabeza (cooldown 15 frames). Altura
+                     * variable: más alto si el jugador mantiene A. */
+                    if (s_bounce_cooldown == 0 && !l_on && lvel != nullptr) {
+                        float fall = lvel->x * gx + lvel->y * gy + lvel->z * gz;
+                        if (fall > 2.0f && hd2 < 55.0f * 55.0f &&
+                            height > 85.0f && height < 155.0f) {
+                            const float imp =
+                                actor_jump_held(local_actor) ? 26.0f : 20.0f;
+                            float bx = -ngx * imp, by = -ngy * imp,
+                                  bz = -ngz * imp;
+                            /* mJumpVec: quitar la componente de gravedad y
+                             * sumar el impulso (como trampleJump). */
+                            Vec3f* jv = actor_jump_vec(local_actor);
+                            if (jv != nullptr) {
+                                float jt = jv->x * ngx + jv->y * ngy +
+                                           jv->z * ngz;
+                                jv->x = jv->x - ngx * jt + bx;
+                                jv->y = jv->y - ngy * jt + by;
+                                jv->z = jv->z - ngz * jt + bz;
+                            }
+                            lvel->x = bx; lvel->y = by; lvel->z = bz;
+                            actor_set_on_ground_bit(local_actor, false);
+                            actor_set_jumping_bit(local_actor, true);
+                            remote_change_anim(local_actor, "ジャンプ");
+                            /* Stretch vertical (juice) + squash del puppet
+                             * pisado + evento de red. */
+                            s_local_stretch = 11;
+                            s_remote_squash[slot] = 18;
+                            s_trample_seq++;
+                            /* trample_target = player_id de red del dueño
+                             * del puppet (slot != ID: find_free_slot). */
+                            {
+                                starlight::net::PlayerData* tp =
+                                    starlight::net::player_get(
+                                        (uint8_t)slot);
+                                s_trample_slot = tp != nullptr
+                                    ? tp->id : (uint8_t)slot;
+                                /* Ver el comentario del otro sitio TX:
+                                 * mapear el id local del host (2) al
+                                 * wire-id (0) para la puerta RX del host. */
+                                if (tp != nullptr &&
+                                    tp->id == starlight::net::
+                                        starlight_net_host_remote_id()) {
+                                    s_trample_slot = 0;
+                                }
+                            }
+                            starlight::net::starlight_net_mark_anim_dirty();
+                            s_bounce_cooldown = 15;
+                            if (s_core != nullptr && s_core->log != nullptr) {
+                                bool tx_ok = false;
+                                const bool tx_og =
+                                    actor_on_ground_bit(local_actor, &tx_ok);
+                                char msg[96]; int p = 0;
+                                const char* pre = "[starlight] TRAMPLE_TX seq=";
+                                while (*pre != '\0' && p < 95) { msg[p++] = *pre++; }
+                                p = append_i32(msg, 96, p, (int)s_trample_seq);
+                                const char* mid = " tgt=";
+                                while (*mid != '\0' && p < 95) { msg[p++] = *mid++; }
+                                msg[p++] = (char)('0' + slot);
+                                const char* mid2 = " ms=";
+                                while (*mid2 != '\0' && p < 95) { msg[p++] = *mid2++; }
+                                p = append_i32(msg, 96, p, (int)now_ms);
+                                const char* mid3 = " og=";
+                                while (*mid3 != '\0' && p < 95) { msg[p++] = *mid3++; }
+                                p = append_i32(msg, 96, p, tx_og ? 1 : 0);
+                                msg[p] = '\0';
+                                s_core->log(s_mod, msg);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1648,14 +2271,14 @@ static int32_t starlight_start(const LumaCore* core, const LumaMod* self) {
         int pos = 0;
         const char* prefix = "[starlight] offs:";
         while (prefix[pos] != '\0' && pos < 223) { msg[pos] = prefix[pos]; ++pos; }
-        const char* labels[22] = { " mario=", " manim=", " xanim=", " curanim=",
+        const char* labels[24] = { " mario=", " manim=", " xanim=", " curanim=",
                                    " stick=", " w=", " mov=", " ongbit=",
                                    " fc=", " rate=", " widx=", " front=",
                                    " head=", " jmpbit=", " hipdrop=",
                                    " walljmp=", " squat=", " frozen=",
                                    " jumpvec=", " basemtx=", " frcdmtx=",
-                                   " mtxfrc=" };
-        int32_t vals[22] = { g_off_mario, g_off_mario_anim, g_off_xanime,
+                                   " mtxfrc=", " sb=", " bsm=" };
+        int32_t vals[24] = { g_off_mario, g_off_mario_anim, g_off_xanime,
                              g_off_cur_anim, g_off_stick,
                              g_off_weights, g_off_movestates,
                              g_off_onground_bit, g_off_framectrl,
@@ -1665,8 +2288,9 @@ static int32_t starlight_start(const LumaCore* core, const LumaMod* self) {
                              g_off_walljump_bit, g_off_squat_bit,
                              g_off_anim_frozen, g_off_jump_vec,
                              g_off_base_mtx, g_off_forced_base_mtx,
-                             g_off_base_mtx_forced };
-        for (int i = 0; i < 22 && pos < 380; ++i) {
+                             g_off_base_mtx_forced, g_off_scalebody_bit,
+                             g_off_base_scale_mtx };
+        for (int i = 0; i < 24 && pos < 380; ++i) {
             const char* lb = labels[i];
             while (*lb != '\0' && pos < 382) { msg[pos++] = *lb++; }
             pos = append_i32(msg, 384, pos, vals[i]);
@@ -1774,6 +2398,11 @@ static const LumaImport s_imports[] = {
      * logs: "sus firmas: void(const char *, const char *)". */
     LUMA_FUNCTION(s_change_anim_fn,
                   "MarioActor::changeAnimation", "void(const char *, const char *)"),
+    /* Opcional: HitSensorKeeper::invalidate() desactiva todos los sensores
+     * del puppet (sin patadas ni destello azul al tocarse). Si la firma no
+     * resuelve, el slot queda nullptr y se omite en silencio. */
+    {LUMA_IMPORT_FUNCTION, LUMA_OPTIONAL, "HitSensorKeeper::invalidate",
+     "void()", &s_invalidate_sensors_fn, 0, 0, 0},
 
     /* Campos offset del actor */
     LUMA_FIELD(g_off_pos, "LiveActor.mPosition", "Vec3f"),
@@ -1785,6 +2414,8 @@ static const LumaImport s_imports[] = {
      &g_off_vel, 0, 0, 0},
     {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "LiveActor.mGravity", "Vec3f",
      &g_off_grav, 0, 0, 0},
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "LiveActor.mSensorKeeper",
+     "HitSensorKeeper *", &g_off_sensor_keeper, 0, 0, 0},
 
     /* Campos para la animación del actor remoto (stick virtual +
      * validación de changeAnimation). Todos opcionales. */
@@ -1857,15 +2488,52 @@ static const LumaImport s_imports[] = {
      * slot recibe la posición en BITS dentro de MovementStates. */
     {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.jumping",
      "unsigned int : 1", &g_off_jumping_bit, 0, 0, 0},
+    /* Bit jumpHeld: el jugador mantiene A desde el despegue; al rebotar
+     * encima da un salto más alto (control de altura). */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.jumpHeld",
+      "unsigned int : 1", &g_off_jumpheld_bit, 0, 0, 0},
+    /* LiveActor.mScale: squash/stretch elástico del rebote y del pisotón. */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "LiveActor.mScale", "Vec3f",
+      &g_off_scale, 0, 0, 0},
+    /* Modelo activo del actor para escribir mBaseScale del render:
+     * mModels (arreglo de punteros), mCurrModel (índice u8) y el offset
+     * de Model.mBaseScale. Todos opcionales: si no resuelven, se omite. */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "MarioActor.mModels",
+      "PlayerModel **", &g_off_models, 0, 0, 0},
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "MarioActor.mCurrModel", "u8",
+      &g_off_curr_model, 0, 0, 0},
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Model.mBaseScale", "Vec",
+      &g_off_model_base_scale, 0, 0, 0},
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Model.mFlags", "u32",
+      &g_off_model_flags, 0, 0, 0},
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Model.mAnmMtx", "Mtx *",
+      &g_off_anm_mtx, 0, 0, 0},
+    /* Pose de dibujo y su arreglo de matrices (reservados para
+     * diagnósticos de squash; se resuelven como cualquier offset
+     * opcional). */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Model.mDrawPose", "ModelPose *",
+      &g_off_draw_pose, 0, 0, 0},
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "ModelPose.mJoints", "Mtx *",
+      &g_off_mjoints, 0, 0, 0},
     /* Bits hipDrop/wallJump/squat (ground pound, wall jump, backflip):
      * mismo patrón que onGround/jumping. El receptor los escribe en el
      * puppet para que su controlMain no cancele esas animaciones. */
     {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.hipDrop",
      "unsigned int : 1", &g_off_hipdrop_bit, 0, 0, 0},
+    /* Bit spinHipDrop: Spin Ground Pound activo (jumpToHipDrop). */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.spinHipDrop",
+     "unsigned int : 1", &g_off_spinhitdrop_bit, 0, 0, 0},
     {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.wallJump",
      "unsigned int : 1", &g_off_walljump_bit, 0, 0, 0},
     {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.squat",
      "unsigned int : 1", &g_off_squat_bit, 0, 0, 0},
+    /* Bit scaleBody: habilita mScale→mBaseScaleMtx en el render (crush
+     * nativo). Opcional: si no resuelve, el squash cae a la ruta mBaseScale. */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "Mario::MovementStates.scaleBody",
+      "unsigned int : 1", &g_off_scalebody_bit, 0, 0, 0},
+    /* mBaseScaleMtx: respaldo de la matriz de escala del actor. */
+    {LUMA_IMPORT_FIELD, LUMA_OPTIONAL, "MarioActor.mBaseScaleMtx", "Mtx34f",
+      &g_off_base_scale_mtx, 0, 0, 0},
 
 };
 

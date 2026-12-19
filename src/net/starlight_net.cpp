@@ -375,6 +375,9 @@ static void send_local_state(const LumaMod* mod,
             pkt.basemtx_rot[i] = local->basemtx_rot[i];
         }
         pkt.jumping = local->jumping;
+        /* Evento "me saltaron encima": contador + slot objetivo. */
+        pkt.trample_seq = local->trample_seq;
+        pkt.trample_target = local->trample_target;
         /* Bits hipDrop/wallJump/squat: ground pound, wall jump y backflip. */
         pkt.hip_drop = local->hip_drop;
         pkt.wall_jump = local->wall_jump;
@@ -405,6 +408,8 @@ static void send_local_state(const LumaMod* mod,
             pkt.basemtx_rot[i] = 0.0f;
         }
         pkt.jumping = 0;
+        pkt.trample_seq = 0;
+        pkt.trample_target = 0;
         pkt.hip_drop = 0;
         pkt.wall_jump = 0;
         pkt.squat = 0;
@@ -564,6 +569,7 @@ bool starlight_net_is_ready() { return s_ready; }
 void starlight_net_mark_anim_dirty() { s_last_state_send = 0; }
 bool starlight_net_is_host() { return s_is_host; }
 bool starlight_net_is_connected() { return s_ready && s_joined; }
+uint8_t starlight_net_host_remote_id() { return s_host_remote_id; }
 
 // ── Dispatch público ────────────────────────────────────────────
 

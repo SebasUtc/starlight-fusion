@@ -69,6 +69,12 @@ void starlight_net_mark_anim_dirty();
 bool starlight_net_is_host();
 bool starlight_net_is_connected();
 
+/** ID local que el cliente asigna al host (el host en el cable usa ID 0;
+ *  el cliente lo reescribe a s_host_remote_id, típicamente 2). En el host
+ *  devuelve 0. Útil para mapear un target de trample del espacio local al
+ *  wire-id antes de enviarlo. */
+uint8_t starlight_net_host_remote_id();
+
 /**
  * Dispatch interno: maneja un paquete recibido.
  * En modo Host asigna slots y responde JOIN_ACK.

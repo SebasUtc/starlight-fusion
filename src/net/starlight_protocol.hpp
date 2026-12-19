@@ -155,6 +155,13 @@ struct PacketPlayerState {
     /* Bit jumping de Mario::MovementStates: se sincroniza para que el
      * receptor no cancele la animación de salto del puppet. */
     uint8_t    jumping;
+
+    /* Evento "me saltaron encima": contador incremental (nunca pierde un
+     * evento de 1 frame) + slot del puppet que recibió el pisotón. El que
+     * fue pisado lo recibe y dispara el squash elástico en su actor local. */
+    uint32_t   trample_seq;
+    uint8_t    trample_target;
+    uint8_t    reserved2[3];
 };
 
 /** PKT_KEEP_ALIVE — Ping simple para mantener peer vivo. */
